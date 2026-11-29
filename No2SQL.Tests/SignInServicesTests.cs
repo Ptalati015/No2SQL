@@ -21,26 +21,31 @@ public sealed class SignInServicesTests
     [InlineData("none")]
     [InlineData("bearer token")]
     [InlineData("identity provider")]
+    [InlineData("built-in sign-in")]
     public async Task No_sign_in_mode_registers_Data_Protection_or_a_start_up_service_for_it(string mode)
     {
         const string token = "0123456789abcdef0123456789abcdef-test-token";
         var idp = new TestIdentityProvider();
+        using var builtin = mode == "built-in sign-in" ? new BuiltinAuthServer() : null;
         using var app = mode switch
         {
             "none" => new No2SqlHttpApp(),
             "bearer token" => new No2SqlHttpApp(auth: new HttpAuthOptions { StaticToken = token }),
-            _ => new No2SqlHttpApp(idp.Register, auth: TestIdentityProvider.Options()),
+            "identity provider" => new No2SqlHttpApp(idp.Register, auth: TestIdentityProvider.Options()),
+            _ => null,
         };
-        using var client = app.CreateClient();   // starts the host and every start-up service
+        using var client = app?.CreateClient() ?? builtin!.Client;   // the host and every start-up service have started
+        var services = app?.Services ?? builtin!.Services;
 
-        Assert.Null(app.Services.GetService<IDataProtectionProvider>());
-        Assert.DoesNotContain(app.Services.GetServices<IHostedService>(), service => service.GetType().FullName!.Contains("DataProtection", StringComparison.Ordinal));
+        Assert.Null(services.GetService<IDataProtectionProvider>());
+        Assert.DoesNotContain(services.GetServices<IHostedService>(), service => service.GetType().FullName!.Contains("DataProtection", StringComparison.Ordinal));
 
         // Sign-in still works without it.
         var bearer = mode switch
         {
             "bearer token" => token,
             "identity provider" => idp.Token(issuedAt: DateTime.UtcNow),
+            "built-in sign-in" => (await builtin!.SignInAsync()).AccessToken,
             _ => null,
         };
         var reply = await client.RpcAsync("tools/list", configure: request =>

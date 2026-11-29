@@ -23,6 +23,10 @@ internal static class ToolCallAudit
     // Long enough for any MongoDB name, short enough that one call cannot flood the log.
     internal const int MaxValueLength = 128;
 
+    // The caller id comes from sign-in, not from the request, and sign-in keeps it to this length. It is
+    // written in full: cut short, two callers with the same first characters would look like one.
+    internal const int MaxCallerLength = BearerAuthenticationHandler.MaxSubjectLength;
+
     public static IMcpServerBuilder WithToolCallAudit(this IMcpServerBuilder builder) =>
         builder.WithRequestFilters(filters => filters.AddCallToolFilter(next => async (context, cancellationToken) =>
         {
@@ -52,7 +56,7 @@ internal static class ToolCallAudit
                         Quote(context.Params?.Name),
                         Quote(StringArgument(arguments, DatabaseArgument)),
                         Quote(StringArgument(arguments, CollectionArgument)),
-                        Quote(CallerId(context.User)),
+                        Quote(CallerId(context.User), MaxCallerLength),
                         outcome,
                         (long)clock.GetElapsedTime(started).TotalMilliseconds);
                 }
@@ -81,16 +85,16 @@ internal static class ToolCallAudit
 
     // Values come from the caller, so they are JSON-quoted: a newline or a quote in a name cannot
     // start a fake log line or break the key=value layout. "-" means the argument was not given.
-    internal static string Quote(string? value)
+    internal static string Quote(string? value, int maxLength = MaxValueLength)
     {
         if (value is null)
         {
             return "-";
         }
 
-        if (value.Length > MaxValueLength)
+        if (value.Length > maxLength)
         {
-            value = value[..MaxValueLength] + "...";
+            value = value[..maxLength] + "...";
         }
 
         return $"\"{JsonEncodedText.Encode(value)}\"";

@@ -45,9 +45,10 @@ jobs:
       # error handling, clean exit and that no environment values leak into its output.
       # --require-annotations: every tool must carry the MCP-3 annotations.
       # --require-tool-errors: failing MongoDB tool calls must return isError: true (BL-2).
+      # --require-discover: repeat the checks on the server/discover (2026-07-28) path that current clients use.
       - name: MCP stdio smoke test
         timeout-minutes: 2
-        run: python3 -I .github/scripts/mcp_smoke_test.py --expected-tools 10 --require-annotations --require-tool-errors -- dotnet run --project No2SQL/No2SQL.csproj -c Release --no-build
+        run: python3 -I .github/scripts/mcp_smoke_test.py --expected-tools 10 --require-annotations --require-tool-errors --require-discover -- dotnet run --project No2SQL/No2SQL.csproj -c Release --no-build
 
       # server.json must validate against its own $schema, and both READMEs must carry
       # the exact "mcp-name: <server.json name>" marker the MCP Registry checks.
@@ -66,10 +67,9 @@ jobs:
           set -euo pipefail
           dotnet list No2SQL.sln package --vulnerable --include-transitive | tee vulnerable.txt
 
-          # Suppress known advisories with no upstream fix available yet
-          SUPPRESSED=(
-            "GHSA-6c8g-7p36-r338"  # SharpCompress CVE-2026-44788 - no fix available as of 2026-05
-          )
+          # Advisories with no upstream fix yet, one GHSA id per line with a comment saying why.
+          # Empty: GHSA-6c8g-7p36-r338 (SharpCompress zip-slip) is fixed by the 0.48.1 pin.
+          SUPPRESSED=()
 
           FILTERED="$(cat vulnerable.txt)"
           for advisory in "${SUPPRESSED[@]}"; do

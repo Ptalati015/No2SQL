@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
+using No2SQL.Security;
 
 namespace No2SQL.Hosting;
 
@@ -29,6 +30,7 @@ internal static class ToolCallAudit
             var services = context.Services;
             var clock = services?.GetService<TimeProvider>() ?? TimeProvider.System;
             var logger = services?.GetService<ILoggerFactory>()?.CreateLogger(Category);
+            var redactor = services?.GetService<SecretRedactor>() ?? SecretRedactor.Process;
             var started = clock.GetTimestamp();
             var outcome = "exception";
             try
@@ -49,10 +51,10 @@ internal static class ToolCallAudit
                     var arguments = context.Params?.Arguments;
                     logger.LogInformation(
                         "tool call: tool={Tool} database={Database} collection={Collection} caller={Caller} outcome={Outcome} duration_ms={DurationMs}",
-                        Quote(context.Params?.Name),
-                        Quote(StringArgument(arguments, DatabaseArgument)),
-                        Quote(StringArgument(arguments, CollectionArgument)),
-                        Quote(CallerId(context.User)),
+                        Quote(context.Params?.Name, redactor),
+                        Quote(StringArgument(arguments, DatabaseArgument), redactor),
+                        Quote(StringArgument(arguments, CollectionArgument), redactor),
+                        Quote(CallerId(context.User), redactor),
                         outcome,
                         (long)clock.GetElapsedTime(started).TotalMilliseconds);
                 }
@@ -81,13 +83,19 @@ internal static class ToolCallAudit
 
     // Values come from the caller, so they are JSON-quoted: a newline or a quote in a name cannot
     // start a fake log line or break the key=value layout. "-" means the argument was not given.
-    internal static string Quote(string? value)
+    //
+    // A caller can paste a secret into a name (the token into databaseName, say). The console writer
+    // masks secrets in the finished line, but by then the value may be cut, or escaped (JSON encoding
+    // writes + as \u002B, as it does ' & < > " ` and non-ASCII), and no longer match. So the raw value
+    // is masked first, then cut, then encoded.
+    internal static string Quote(string? value, SecretRedactor redactor)
     {
         if (value is null)
         {
             return "-";
         }
 
+        value = redactor.Redact(value);
         if (value.Length > MaxValueLength)
         {
             value = value[..MaxValueLength] + "...";

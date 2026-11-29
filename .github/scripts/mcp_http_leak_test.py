@@ -62,6 +62,17 @@ def canary(name):
     return f"no2sql-{name}-canary-{secrets.token_hex(10)}"
 
 
+def base64_canary(name):
+    """A canary with + and /, the shape of `openssl rand -base64 32`. JSON encoding writes + as
+    \\u002B, so a value escaped before it is masked would no longer match the secret."""
+    return f"no2sql-{name}-canary-{secrets.token_hex(8)}+{secrets.token_hex(8)}/{secrets.token_hex(4)}"
+
+
+def fragments(value, size=12):
+    """Every run of `size` characters of a secret: a cut or partly escaped copy is still the secret."""
+    return {value[i:i + size] for i in range(len(value) - size + 1)}
+
+
 def free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -215,7 +226,7 @@ def run_with_secret_file(command, args):
         "MongoDB connection string (file)": file_conn,
         "MongoDB password (NO2SQL_MONGO)": env_pw,
         "MongoDB connection string (NO2SQL_MONGO)": env_conn,
-        "NO2SQL_HTTP_TOKEN": canary("token"),
+        "NO2SQL_HTTP_TOKEN": base64_canary("token"),
         "NO2SQL_OWNER_PASSWORD": canary("owner"),
         "Authorization header that is not the token": canary("bearer"),
         "Cookie header": canary("cookie"),
@@ -288,6 +299,12 @@ def run_with_secret_file(command, args):
         tool_calls += 1
         server.rpc("tools/call", {"name": "test_connectivity", "arguments": {"x": hidden["unaudited tool argument"]}}, headers)
         tool_calls += 1
+        # A client that pasted the token into a name the audit line logs: the line must show
+        # [redacted], not the token, even though JSON encoding escapes its + (and a long name is cut).
+        server.rpc("tools/call", {"name": "generate_sql_schema",
+                                  "arguments": {"databaseName": hidden["NO2SQL_HTTP_TOKEN"],
+                                                "collectionName": hidden["NO2SQL_HTTP_TOKEN"] * 4}}, headers)
+        tool_calls += 1
         server.rpc("tools/call", {"name": "no_such_tool", "arguments": {"x": hidden["unaudited tool argument"]}}, headers)
         server.rpc("no2sql/unknown-method", {"x": hidden["unknown method parameter"]}, headers)
         server.rpc("tools/call", headers=headers, raw_body="{not json " + hidden["body that is not JSON"])
@@ -306,6 +323,13 @@ def run_with_secret_file(command, args):
         if "duration_ms=" not in line or f'caller="static-token:{fingerprint}"' not in line:
             server.die(f"audit line without duration or without the token's fingerprint as caller: {line}")
     print(f"audit: one line per tool call ({tool_calls}), caller is the token's fingerprint")
+    pasted = [line for line in audit if 'tool="generate_sql_schema"' in line]
+    if len(pasted) != 1 or 'database="[redacted]"' not in pasted[0] or 'collection="[redacted][redacted]' not in pasted[0]:
+        server.die(f"the token sent as a database or collection name is not masked in the audit line: {pasted}")
+    output = server.output()
+    if any(piece in output for piece in fragments(hidden["NO2SQL_HTTP_TOKEN"])):
+        server.die("part of NO2SQL_HTTP_TOKEN appeared in the server output (cut or escaped copy)")
+    print("audit: the token sent as a name is masked, also with + in it and past the length cut")
     check_no_leak(server, hidden, "run 1")
 
 

@@ -19,26 +19,21 @@ namespace No2SQL.Tests.Infrastructure;
 /// using var app = new No2SqlHttpApp(services => services.AddSingleton&lt;TimeProvider&gt;(clock));
 /// </code>
 /// </example>
-public sealed class No2SqlHttpApp : IDisposable
+internal sealed class No2SqlHttpApp : IDisposable
 {
     private readonly Factory _factory;
 
     /// <param name="configureTestServices">Runs after the application's own registrations, so it can replace them.</param>
     /// <param name="mongoConnectionString">What NO2SQL_MONGO would hold. Null means "not set".</param>
-    public No2SqlHttpApp(Action<IServiceCollection>? configureTestServices = null, string? mongoConnectionString = null)
-        : this(configureTestServices, mongoConnectionString, hardening: null)
-    {
-    }
-
-    /// <param name="configureTestServices">Runs after the application's own registrations, so it can replace them.</param>
-    /// <param name="mongoConnectionString">What NO2SQL_MONGO would hold. Null means "not set".</param>
     /// <param name="hardening">The P2-6 settings. Null means the defaults for the default listen address.</param>
-    internal No2SqlHttpApp(
-        Action<IServiceCollection>? configureTestServices,
-        string? mongoConnectionString,
-        HttpHardeningOptions? hardening)
+    /// <param name="auth">The sign-in settings. Null means none (anonymous HTTP mode).</param>
+    public No2SqlHttpApp(
+        Action<IServiceCollection>? configureTestServices = null,
+        string? mongoConnectionString = null,
+        HttpHardeningOptions? hardening = null,
+        HttpAuthOptions? auth = null)
     {
-        _factory = new Factory(mongoConnectionString, configureTestServices, hardening);
+        _factory = new Factory(mongoConnectionString, configureTestServices, hardening, auth ?? HttpAuthOptions.None);
     }
 
     /// <summary>The application's service provider.</summary>
@@ -55,7 +50,7 @@ public sealed class No2SqlHttpApp : IDisposable
 
     // Program is internal to No2SQL, so the factory stays internal and this class wraps it.
     private sealed class Factory(
-        string? mongoConnectionString, Action<IServiceCollection>? configureTestServices, HttpHardeningOptions? hardening)
+        string? mongoConnectionString, Action<IServiceCollection>? configureTestServices, HttpHardeningOptions? hardening, HttpAuthOptions auth)
         : WebApplicationFactory<Program>
     {
         // No2SQL's entry point decides between stdio and HTTP from the command line and builds its
@@ -64,7 +59,7 @@ public sealed class No2SqlHttpApp : IDisposable
         protected override IHostBuilder CreateHostBuilder() =>
             new HostBuilder().ConfigureWebHost(web =>
             {
-                web.ConfigureServices(services => HttpServer.ConfigureServices(services, mongoConnectionString, hardening));
+                web.ConfigureServices(services => HttpServer.ConfigureServices(services, mongoConnectionString, auth, hardening));
                 web.Configure(HttpServer.ConfigurePipeline);
             });
 

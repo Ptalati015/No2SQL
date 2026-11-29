@@ -30,7 +30,7 @@ public sealed class KestrelLimitsTests : IAsyncDisposable
             HttpHardening.ConfigureLimits(kestrel, hardening);
             kestrel.Listen(IPAddress.Loopback, 0);
         });
-        HttpServer.ConfigureServices(builder.Services, mongoConnectionString: null, hardening);
+        HttpServer.ConfigureServices(builder.Services, mongoConnectionString: null, HttpAuthOptions.None, hardening);
         _app = builder.Build();
         HttpServer.ConfigurePipeline(_app);
         _app.StartAsync(TestContext.Current.CancellationToken).GetAwaiter().GetResult();

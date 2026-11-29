@@ -8,10 +8,13 @@ headers and body):
 Run 1 reads the connection string from NO2SQL_MONGO_FILE (a valid string for an
 unreachable server, with a secret password and a trailing newline) while
 NO2SQL_MONGO holds a different, malformed secret: the file must win. The
-NO2SQL_HTTP_TOKEN and NO2SQL_OWNER_PASSWORD variables hold canaries. Every
-request carries an Authorization and a Cookie canary, and some carry a canary
-in tool arguments that are not audited, in an unknown tool, an unknown method
-and a body that is not JSON. Each tool call must write exactly one audit line.
+NO2SQL_HTTP_TOKEN and NO2SQL_OWNER_PASSWORD variables hold canaries. The token
+turns sign-in on (P2-4): /mcp without it, and with another canary as the bearer
+token, must answer 401. Every other request is signed in with the token and
+carries a Cookie canary, and some carry a canary in tool arguments that are not
+audited, in an unknown tool, an unknown method and a body that is not JSON.
+Each tool call must write exactly one audit line, and its caller is the token's
+fingerprint, never the token.
 
 Run 2 repeats a tool call for each malformed NO2SQL_MONGO the stdio smoke test
 uses (the driver's parse error can quote the whole string).
@@ -24,6 +27,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import http.client
 import json
 import os
@@ -213,7 +217,7 @@ def run_with_secret_file(command, args):
         "MongoDB connection string (NO2SQL_MONGO)": env_conn,
         "NO2SQL_HTTP_TOKEN": canary("token"),
         "NO2SQL_OWNER_PASSWORD": canary("owner"),
-        "Authorization header": canary("bearer"),
+        "Authorization header that is not the token": canary("bearer"),
         "Cookie header": canary("cookie"),
         "unaudited tool argument": canary("argument"),
         "unknown method parameter": canary("method"),
@@ -234,8 +238,19 @@ def run_with_secret_file(command, args):
 
         server = HttpServer(command, env, args.timeout)
         server.wait_until_up()
+
+        # NO2SQL_HTTP_TOKEN turns sign-in on. A call without the token, or with another value, is
+        # refused, and neither the token nor the other value may reach a log line or a response.
+        cookie = {"Cookie": f"session={hidden['Cookie header']}"}
+        other = {"Authorization": f"Bearer {hidden['Authorization header that is not the token']}"}
+        for label, extra in (("no token", {}), ("another token", other)):
+            status, _ = server.rpc("tools/list", headers={**cookie, **extra})
+            if status != 401:
+                server.die(f"/mcp with {label} must answer 401 when NO2SQL_HTTP_TOKEN is set, got HTTP {status}")
+        print("sign-in: /mcp without the token and with another token answers 401")
+
         headers = {
-            "Authorization": f"Bearer {hidden['Authorization header']}",
+            "Authorization": f"Bearer {hidden['NO2SQL_HTTP_TOKEN']}",
             "Cookie": f"session={hidden['Cookie header']}",
         }
 
@@ -286,10 +301,11 @@ def run_with_secret_file(command, args):
     known_tool_audits = [line for line in audit if 'tool="no_such_tool"' not in line]
     if len(known_tool_audits) != tool_calls:
         server.die(f"expected {tool_calls} audit lines for tool calls, found {len(known_tool_audits)}:\n" + "\n".join(audit))
+    fingerprint = hashlib.sha256(hidden["NO2SQL_HTTP_TOKEN"].encode("utf-8")).hexdigest()[:8]
     for line in audit:
-        if "duration_ms=" not in line or "caller=" not in line:
-            server.die(f"audit line without duration or caller: {line}")
-    print(f"audit: one line per tool call ({tool_calls})")
+        if "duration_ms=" not in line or f'caller="static-token:{fingerprint}"' not in line:
+            server.die(f"audit line without duration or without the token's fingerprint as caller: {line}")
+    print(f"audit: one line per tool call ({tool_calls}), caller is the token's fingerprint")
     check_no_leak(server, hidden, "run 1")
 
 

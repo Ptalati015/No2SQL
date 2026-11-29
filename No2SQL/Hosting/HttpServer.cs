@@ -35,22 +35,27 @@ internal static class HttpServer
             return ConfigurationError;
         }
 
+        // The sign-in settings are read before the hardening settings: both use NO2SQL_PUBLIC_URL, and
+        // the sign-in rules for it are the stricter ones (https, no path), so their message is the one shown.
+        if (!HttpAuthOptions.TryParse(Environment.GetEnvironmentVariable, out var auth, out error))
+        {
+            Console.Error.WriteLine($"[No2SQL] {error}");
+            return ConfigurationError;
+        }
+
+        if (StartupRefusal(bindings, auth, options.AllowAnonymous) is { } refusal)
+        {
+            Console.Error.WriteLine($"[No2SQL] {refusal}");
+            return ConfigurationError;
+        }
+
         if (!HttpHardeningOptions.TryParse(Environment.GetEnvironmentVariable, bindings, out var hardening, out error))
         {
             Console.Error.WriteLine($"[No2SQL] {error}");
             return ConfigurationError;
         }
 
-        // HTTP mode has no authentication yet, so it must not be reachable from other machines by
-        // accident: anything but a loopback address needs the explicit --allow-anonymous flag.
         var exposed = bindings.Where(b => !b.IsLoopback).Select(b => b.DisplayUrl).ToList();
-        if (exposed.Count > 0 && !options.AllowAnonymous)
-        {
-            Console.Error.WriteLine(
-                $"[No2SQL] Refusing to start: {string.Join(", ", exposed)} can be reached from other machines and HTTP mode has no authentication. " +
-                $"Listen on a loopback address (the default is {HttpBindings.DefaultUrls}), or pass {StartupOptions.AllowAnonymousFlag} to expose the MongoDB tools to anyone who can reach that address.");
-            return ConfigurationError;
-        }
 
         // HTTP mode logs to stdout, the stream container platforms collect (in stdio mode stdout belongs
         // to the MCP protocol, so logs go to stderr there). The code shared with stdio writes its notices
@@ -79,6 +84,8 @@ internal static class HttpServer
         // One line per entry with a UTC timestamp, the shape container log collectors expect. There is no
         // request or body logging (no UseHttpLogging), so Authorization, Cookie and Set-Cookie are never
         // logged; the audit line per tool call (ToolCallAudit) is the record of what was asked.
+        // The sign-in handler's base class logs every unauthenticated request at Information; the
+        // handler writes its own line with the reason instead.
         builder.Logging.AddSimpleConsole(console =>
         {
             console.SingleLine = true;
@@ -86,6 +93,7 @@ internal static class HttpServer
             console.TimestampFormat = "yyyy-MM-ddTHH:mm:ss.fffZ ";
         });
         builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
+        builder.Logging.AddFilter(typeof(BearerAuthenticationHandler).FullName, LogLevel.Warning);
 
         builder.WebHost.UseKestrelCore().ConfigureKestrel(kestrel =>
         {
@@ -107,7 +115,7 @@ internal static class HttpServer
             }
         });
 
-        ConfigureServices(builder.Services, mongoConn, hardening);
+        ConfigureServices(builder.Services, mongoConn, auth, hardening);
 
         await using var app = builder.Build();
         ConfigurePipeline(app);
@@ -125,8 +133,23 @@ internal static class HttpServer
             return 1;
         }
 
-        // Written on every start, never only once: there is no sign-in in front of the tools yet.
-        if (exposed.Count > 0)
+        // Written on every start, never only once.
+        if (auth.RequiresSignIn)
+        {
+            var methods = new List<string>();
+            if (auth.HasStaticToken)
+            {
+                methods.Add($"the bearer token in {HttpAuthOptions.TokenVariable}");
+            }
+
+            if (auth.HasAuthority)
+            {
+                methods.Add($"access tokens from {auth.Authority} for {auth.McpUrl} with scope {auth.Scope}");
+            }
+
+            Console.Out.WriteLine($"[No2SQL] Sign-in required on {McpPath}: {string.Join(", or ", methods)}.");
+        }
+        else if (exposed.Count > 0)
         {
             Console.Out.WriteLine(
                 $"[No2SQL] WARNING: {StartupOptions.AllowAnonymousFlag} is set. {string.Join(", ", exposed)} has no authentication: anyone who can reach it can use the MongoDB tools.");
@@ -149,14 +172,43 @@ internal static class HttpServer
     }
 
     /// <summary>
-    /// The services of HTTP mode: the shared No2SQL services and tools, routing, the hardening layer
-    /// (<see cref="HttpHardening"/>) and the MCP SDK's Streamable HTTP transport.
+    /// Why HTTP mode must not start with these settings, or null when it may. Without sign-in the
+    /// server must not be reachable from other machines by accident: anything but a loopback address
+    /// needs sign-in configured or the explicit --allow-anonymous flag.
     /// </summary>
+    public static string? StartupRefusal(IReadOnlyList<HttpBinding> bindings, HttpAuthOptions auth, bool allowAnonymous)
+    {
+        if (allowAnonymous && auth.RequiresSignIn)
+        {
+            return $"{StartupOptions.AllowAnonymousFlag} cannot be combined with {HttpAuthOptions.TokenVariable} or {HttpAuthOptions.AuthorityVariable}. " +
+                "Remove the flag to require sign-in, or unset both variables to run without it.";
+        }
+
+        var exposed = bindings.Where(b => !b.IsLoopback).Select(b => b.DisplayUrl).ToList();
+        if (exposed.Count > 0 && !auth.RequiresSignIn && !allowAnonymous)
+        {
+            return $"Refusing to start: {string.Join(", ", exposed)} can be reached from other machines and no sign-in is configured. " +
+                $"Set {HttpAuthOptions.TokenVariable} or {HttpAuthOptions.AuthorityVariable}, listen on a loopback address (the default is {HttpBindings.DefaultUrls}), " +
+                $"or pass {StartupOptions.AllowAnonymousFlag} to expose the MongoDB tools to anyone who can reach that address.";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The services of HTTP mode: the shared No2SQL services and tools, routing, the hardening layer
+    /// (<see cref="HttpHardening"/>), sign-in when it is configured, and the MCP SDK's Streamable HTTP
+    /// transport.
+    /// </summary>
+    /// <param name="auth">The sign-in settings. Required on purpose: there is no default that could
+    /// leave /mcp open by omission. Pass <see cref="HttpAuthOptions.None"/> for anonymous HTTP mode.</param>
     /// <param name="hardening">Null means the defaults for the default listen address.</param>
-    public static void ConfigureServices(IServiceCollection services, string? mongoConnectionString, HttpHardeningOptions? hardening = null)
+    public static void ConfigureServices(
+        IServiceCollection services, string? mongoConnectionString, HttpAuthOptions auth, HttpHardeningOptions? hardening = null)
     {
         services.AddRoutingCore();
         services.AddHttpHardening(hardening ?? HttpHardeningOptions.Defaults);
+        services.AddNo2SqlHttpAuth(auth);
         services
             .AddNo2SqlServices(mongoConnectionString)
             // Stateless Streamable HTTP: no Mcp-Session-Id, no GET stream, no legacy SSE endpoints.
@@ -166,14 +218,27 @@ internal static class HttpServer
 
     /// <summary>
     /// The whole request pipeline: the hardening layer around routing (see <see cref="HttpHardening"/>
-    /// for the order) and two endpoints. Any other path is a 404 with an empty body. There is
-    /// deliberately no developer exception page, no static files, no HTTPS redirection, no CORS and
-    /// no request logging.
+    /// for the order), sign-in when it is configured, the MCP endpoint, the health check and (with an
+    /// identity provider) the protected resource metadata. Any other path is a 404 with an empty body.
+    /// There is deliberately no developer exception page, no static files, no HTTPS redirection, no
+    /// CORS and no request logging.
     /// </summary>
     public static void ConfigurePipeline(IApplicationBuilder app)
     {
+        var auth = app.ApplicationServices.GetRequiredService<HttpAuthOptions>();
+
         app.UseHttpHardeningBeforeRouting();
-        app.UseHttpHardeningAfterRouting();
+
+        // Sign-in runs inside the hardening layer, after the rate limiter and before the body-size
+        // step: guessing tokens is rate limited, and only a signed-in caller can make the server
+        // buffer a request body.
+        app.UseHttpHardeningAfterRouting(signIn: auth.RequiresSignIn
+            ? static pipeline =>
+            {
+                pipeline.UseAuthentication();
+                pipeline.UseAuthorization();
+            }
+            : null);
         app.UseEndpoints(endpoints =>
         {
             // Liveness only: no authentication, no MongoDB call, a fixed body.
@@ -183,7 +248,13 @@ internal static class HttpServer
                 context.Response.Headers.CacheControl = "no-store";
                 return context.Response.WriteAsync(HealthBody);
             }).WithRequestTimeout("health");
-            endpoints.MapMcp(McpPath);
+
+            var mcp = endpoints.MapMcp(McpPath);
+            if (auth.RequiresSignIn)
+            {
+                mcp.RequireAuthorization(HttpAuth.McpPolicy);
+                endpoints.MapNo2SqlAuthEndpoints(auth);
+            }
         });
     }
 }

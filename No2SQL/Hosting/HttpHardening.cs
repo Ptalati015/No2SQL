@@ -120,15 +120,22 @@ internal static class HttpHardening
     }
 
     /// <summary>The hardening middleware that runs after routing and before the endpoints.</summary>
-    public static void UseHttpHardeningAfterRouting(this IApplicationBuilder app)
+    /// <param name="signIn">Adds authentication and authorization (P2-4), or null without sign-in. It is
+    /// placed here, and not by the caller, so its position cannot drift: after the rate limiter and before
+    /// the body-size step.</param>
+    public static void UseHttpHardeningAfterRouting(this IApplicationBuilder app, Action<IApplicationBuilder>? signIn = null)
     {
         var options = app.ApplicationServices.GetRequiredService<HttpHardeningOptions>();
         app.UseRequestTimeouts();
         app.Use((context, next) => CheckOriginAndContentType(context, next, options));
         app.UseRateLimiter();
 
+        // After the limiter, so guessing tokens is rate limited like any other call. Before the
+        // body-size step, so a caller who is not signed in is answered 401 and the step below never
+        // buffers its body.
+        signIn?.Invoke(app);
+
         // After the limiter, so a caller cannot make the server buffer bodies beyond its limits.
-        // P2-4: authentication goes between the limiter and this step.
         app.Use((context, next) => CheckBodySize(context, next, options));
     }
 

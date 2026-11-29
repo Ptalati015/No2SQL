@@ -96,6 +96,20 @@ public sealed class JwtAuthTests : IDisposable
         Assert.Null(reply.Message);
     }
 
+    // P2-7's audit line (ToolCallAudit) takes its caller from the signed-in user.
+    [Fact]
+    public async Task The_audit_line_names_the_caller_by_the_subject_of_the_access_token()
+    {
+        var token = _idp.Token(issuedAt: Now);
+
+        var reply = await CallAsync(token);
+
+        Assert.Equal(HttpStatusCode.OK, reply.Http.StatusCode);
+        var audit = Assert.Single(_logs.Lines, line => line.Contains(ToolCallAudit.Category));
+        Assert.Contains("tool=\"test_connectivity\" database=- collection=- caller=\"owner\" outcome=ok", audit);
+        Assert.DoesNotContain(_logs.Lines, line => line.Contains(token) || line.Contains(token.Split('.')[2]));
+    }
+
     [Fact]
     public async Task The_resource_metadata_has_exactly_the_agreed_keys_from_configuration()
     {

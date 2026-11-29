@@ -38,9 +38,10 @@ jobs:
       # error handling, clean exit and that no environment values leak into its output.
       # --require-annotations: every tool must carry the MCP-3 annotations.
       # --require-tool-errors: failing MongoDB tool calls must return isError: true (BL-2).
+      # --require-discover: repeat the checks on the server/discover (2026-07-28) path that current clients use.
       - name: MCP stdio smoke test
         timeout-minutes: 2
-        run: python3 -I .github/scripts/mcp_smoke_test.py --expected-tools 10 --require-annotations --require-tool-errors -- dotnet run --project No2SQL/No2SQL.csproj -c Release --no-build
+        run: python3 -I .github/scripts/mcp_smoke_test.py --expected-tools 10 --require-annotations --require-tool-errors --require-discover -- dotnet run --project No2SQL/No2SQL.csproj -c Release --no-build
 
       # server.json must validate against its own $schema, and both READMEs must carry
       # the exact "mcp-name: <server.json name>" marker the MCP Registry checks.
@@ -127,6 +128,20 @@ jobs:
               exit 1
             fi
           done
+
+      # dotnet list package --vulnerable cannot see the .NET and ASP.NET Core runtime packs that the
+      # self-contained RID packages carry; their patch level comes from the SDK. Reads each bundled
+      # deps.json and fails if the nuget.org vulnerability feed lists that runtime version.
+      - name: Runtime patch-level gate
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          python3 -I .github/scripts/runtime_vuln_gate.py --self-test
+          pkgs=(artifacts/pack/No2SQL.win-*.nupkg artifacts/pack/No2SQL.linux-*.nupkg artifacts/pack/No2SQL.osx-*.nupkg)
+          test "${#pkgs[@]}" -eq 6
+          python3 -I .github/scripts/runtime_vuln_gate.py "${pkgs[@]}"
 
       - name: Upload packed artifacts
         uses: actions/upload-artifact@v4

@@ -64,6 +64,28 @@ public sealed class StaticTokenAuthTests : IDisposable
         Assert.DoesNotContain(caller.Claims, claim => claim.Value.Contains(_token, StringComparison.Ordinal));
     }
 
+    // P2-7's audit line (ToolCallAudit) takes its caller from the signed-in user.
+    [Fact]
+    public async Task The_audit_line_names_the_caller_by_the_fingerprint_and_a_refused_call_writes_none()
+    {
+        var call = new JsonObject { ["name"] = "test_connectivity", ["arguments"] = new JsonObject() };
+        var wrong = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+
+        var refused = await _client.RpcAsync("tools/call", (JsonObject)call.DeepClone(),
+            request => request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", wrong), Cancel);
+        Assert.Equal(HttpStatusCode.Unauthorized, refused.Http.StatusCode);
+        Assert.DoesNotContain(_logs.Lines, line => line.Contains(ToolCallAudit.Category));
+
+        var accepted = await _client.RpcAsync("tools/call", (JsonObject)call.DeepClone(),
+            request => request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token), Cancel);
+        Assert.Equal(HttpStatusCode.OK, accepted.Http.StatusCode);
+
+        var hash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(_token)));
+        var audit = Assert.Single(_logs.Lines, line => line.Contains(ToolCallAudit.Category));
+        Assert.Contains($"tool=\"test_connectivity\" database=- collection=- caller=\"static-token:{hash[..8]}\" outcome=ok", audit);
+        Assert.DoesNotContain(_logs.Lines, line => line.Contains(wrong) || line.Contains(_token));
+    }
+
     [Theory]
     [InlineData("bearer")]
     [InlineData("BEARER")]

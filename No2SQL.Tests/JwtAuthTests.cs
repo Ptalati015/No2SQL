@@ -96,13 +96,30 @@ public sealed class JwtAuthTests : IDisposable
         Assert.Null(reply.Message);
     }
 
+    // P2-7's audit line (ToolCallAudit) takes its caller from the signed-in user.
+    [Fact]
+    public async Task The_audit_line_names_the_caller_by_the_subject_of_the_access_token()
+    {
+        var token = _idp.Token(issuedAt: Now);
+
+        var reply = await CallAsync(token);
+
+        Assert.Equal(HttpStatusCode.OK, reply.Http.StatusCode);
+        var audit = Assert.Single(_logs.Lines, line => line.Contains(ToolCallAudit.Category));
+        Assert.Contains("tool=\"test_connectivity\" database=- collection=- caller=\"owner\" outcome=ok", audit);
+        Assert.DoesNotContain(_logs.Lines, line => line.Contains(token) || line.Contains(token.Split('.')[2]));
+    }
+
     [Fact]
     public async Task The_resource_metadata_has_exactly_the_agreed_keys_from_configuration()
     {
         foreach (var path in new[] { "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource" })
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, path);
-            request.Headers.Host = "evil.example";   // never used: every URL comes from NO2SQL_PUBLIC_URL
+            // A Host the server accepts that is not the public host. It is never used: every URL comes
+            // from NO2SQL_PUBLIC_URL. (A Host outside the accepted list does not get this far; the
+            // hardening layer answers it 400, see HttpHardeningTests.)
+            request.Headers.Host = "127.0.0.1";
             using var response = await _client.SendAsync(request, Cancel);
             var body = await response.Content.ReadAsStringAsync(Cancel);
 

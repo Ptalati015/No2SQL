@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Time.Testing;
@@ -19,6 +20,10 @@ namespace No2SQL.Tests.Infrastructure;
 /// HTTP mode with the built-in authorization server (NO2SQL_OAUTH_BUILTIN=true) on an in-memory server, with a
 /// fresh data directory, a movable clock, captured logs and helpers for each step of the OAuth flow.
 /// Requests carry <c>X-Test-Client-IP</c> to choose the client address (default 203.0.113.10).
+/// The hardening layer (P2-6) is the one the real process builds from the same NO2SQL_PUBLIC_URL, so the
+/// Host, Origin, Content-Type and body-size checks and the security headers are all in front of the
+/// sign-in endpoints. Only its rate limiter is off unless a test asks for it: it allows 20 sign-in
+/// requests and 10 registrations per address, fewer than the tests of the sign-in server's own limits need.
 /// </summary>
 internal sealed partial class BuiltinAuthServer : IDisposable
 {
@@ -34,13 +39,15 @@ internal sealed partial class BuiltinAuthServer : IDisposable
     /// <param name="ownerPassword">NO2SQL_OWNER_PASSWORD; null means a generated one.</param>
     /// <param name="staticToken">NO2SQL_HTTP_TOKEN as well, when set.</param>
     /// <param name="mongoConnectionString">What NO2SQL_MONGO would hold.</param>
+    /// <param name="hardeningRateLimiter">True keeps the hardening layer's rate limiter on, as in the real process.</param>
     public BuiltinAuthServer(
         Action<IServiceCollection>? configureServices = null,
         Action<IApplicationBuilder>? configurePipeline = null,
         string? ownerPassword = "",
         string? staticToken = null,
         TimeSpan? accessTokenLifetime = null,
-        string? mongoConnectionString = null)
+        string? mongoConnectionString = null,
+        bool hardeningRateLimiter = false)
     {
         DataDirectory = Path.Combine(Path.GetTempPath(), "no2sql-oauth-" + Guid.NewGuid().ToString("N"));
         Password = ownerPassword == "" ? "pw-" + Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(18)) : ownerPassword;
@@ -60,12 +67,27 @@ internal sealed partial class BuiltinAuthServer : IDisposable
                 services.AddSingleton<TimeProvider>(Clock);
                 services.AddLogging(logging => logging.AddProvider(Logs));
                 services.AddSingleton<IStartupFilter>(new TestPipeline(configurePipeline));
+                if (!hardeningRateLimiter)
+                {
+                    services.Configure<RateLimiterOptions>(limiter => limiter.GlobalLimiter = null);
+                }
+
                 configureServices?.Invoke(services);
             },
             mongoConnectionString,
+            HardeningForPublicUrl(),
             Options);
         Client = _app.CreateClient();
         _ = Directory;   // creates the data directory and the first key, as start-up does in the real process
+    }
+
+    /// <summary>The hardening settings the real process reads for the default listen address and this public URL.</summary>
+    public static HttpHardeningOptions HardeningForPublicUrl()
+    {
+        Assert.True(HttpBindings.TryParse(null, out var bindings, out _));
+        Assert.True(HttpHardeningOptions.TryParse(
+            name => name == HttpHardeningOptions.PublicUrlVariable ? PublicUrl : null, bindings, out var hardening, out var error), error);
+        return hardening!;
     }
 
     public FakeTimeProvider Clock { get; } = new(new DateTimeOffset(2026, 11, 25, 12, 0, 0, TimeSpan.Zero));

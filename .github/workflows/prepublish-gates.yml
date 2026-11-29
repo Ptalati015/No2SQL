@@ -45,9 +45,26 @@ jobs:
       # error handling, clean exit and that no environment values leak into its output.
       # --require-annotations: every tool must carry the MCP-3 annotations.
       # --require-tool-errors: failing MongoDB tool calls must return isError: true (BL-2).
+      # --require-discover: repeat the checks on the server/discover (2026-07-28) path that current clients use.
       - name: MCP stdio smoke test
         timeout-minutes: 2
-        run: python3 -I .github/scripts/mcp_smoke_test.py --expected-tools 10 --require-annotations --require-tool-errors -- dotnet run --project No2SQL/No2SQL.csproj -c Release --no-build
+        run: python3 -I .github/scripts/mcp_smoke_test.py --expected-tools 10 --require-annotations --require-tool-errors --require-discover -- dotnet run --project No2SQL/No2SQL.csproj -c Release --no-build
+
+      # Starts the built server in HTTP mode on a loopback port and checks that no secret reaches
+      # its logs or any HTTP response: the connection string (from NO2SQL_MONGO_FILE, which must win
+      # over NO2SQL_MONGO) and its password, NO2SQL_HTTP_TOKEN, NO2SQL_OWNER_PASSWORD, the
+      # Authorization and Cookie headers and unaudited tool arguments. Also one audit line per tool
+      # call, a clean exit on SIGTERM and exit code 2 for an unreadable NO2SQL_MONGO_FILE (P2-7).
+      # The built No2SQL.dll runs directly under the dotnet host (one process), so the SIGTERM
+      # reaches the server itself; through `dotnet run` the wrapper dies with 143 instead.
+      - name: MCP HTTP leak test
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          dll="$(find No2SQL/bin/Release -name No2SQL.dll -print -quit)"
+          test -n "$dll"
+          python3 -I .github/scripts/mcp_http_leak_test.py -- dotnet "$dll"
 
       # Starts the built server in HTTP mode on a loopback port and checks that no secret reaches
       # its logs or any HTTP response: the connection string (from NO2SQL_MONGO_FILE, which must win
@@ -67,14 +84,19 @@ jobs:
 
       # server.json must validate against its own $schema, and both READMEs must carry
       # the exact "mcp-name: <server.json name>" marker the MCP Registry checks.
+      # P2-9: the server version, the NuGet entry and the OCI image tag must all equal the csproj
+      # PackageVersion, and the OCI entry must run the image as a stdio server.
       - name: Registry metadata gate
         timeout-minutes: 2
         shell: bash
         run: |
           set -euo pipefail
+          version="$(dotnet msbuild No2SQL/No2SQL.csproj -getProperty:PackageVersion)"
+          repository="$(dotnet msbuild No2SQL/No2SQL.csproj -getProperty:ContainerRepository)"
           python3 -I -m venv "$RUNNER_TEMP/gate-venv"
           "$RUNNER_TEMP/gate-venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary :all: -r .github/scripts/gate-requirements.txt
-          "$RUNNER_TEMP/gate-venv/bin/python" -I .github/scripts/check_registry_metadata.py
+          "$RUNNER_TEMP/gate-venv/bin/python" -I .github/scripts/check_registry_metadata.py \
+            --package-version "${version//[$'\r\n ']/}" --container-repository "${repository//[$'\r\n ']/}"
 
       - name: Scan vulnerable packages
         shell: bash
@@ -82,10 +104,9 @@ jobs:
           set -euo pipefail
           dotnet list No2SQL.sln package --vulnerable --include-transitive | tee vulnerable.txt
 
-          # Suppress known advisories with no upstream fix available yet
-          SUPPRESSED=(
-            "GHSA-6c8g-7p36-r338"  # SharpCompress CVE-2026-44788 - no fix available as of 2026-05
-          )
+          # Advisories with no upstream fix yet, one GHSA id per line with a comment saying why.
+          # Empty: GHSA-6c8g-7p36-r338 (SharpCompress zip-slip) is fixed by the 0.48.1 pin.
+          SUPPRESSED=()
 
           FILTERED="$(cat vulnerable.txt)"
           for advisory in "${SUPPRESSED[@]}"; do
@@ -152,8 +173,35 @@ jobs:
             fi
           done
 
+      # dotnet list package --vulnerable cannot see the .NET and ASP.NET Core runtime packs that the
+      # self-contained RID packages carry; their patch level comes from the SDK. Reads each bundled
+      # deps.json and fails if the nuget.org vulnerability feed lists that runtime version.
+      - name: Runtime patch-level gate
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          python3 -I .github/scripts/runtime_vuln_gate.py --self-test
+          pkgs=(artifacts/pack/No2SQL.win-*.nupkg artifacts/pack/No2SQL.linux-*.nupkg artifacts/pack/No2SQL.osx-*.nupkg)
+          test "${#pkgs[@]}" -eq 6
+          python3 -I .github/scripts/runtime_vuln_gate.py "${pkgs[@]}"
+
       - name: Upload packed artifacts
         uses: actions/upload-artifact@v4
         with:
           name: no2sql-packages
           path: artifacts/pack/*.nupkg
+      # P2-8: builds the multi-arch container image into an OCI archive (no Docker, no push) and
+      # checks it: platforms, non-root user, runtime >= 10.0.15, default env intact, no baked-in
+      # secret or --allow-anonymous, MCP name and OCI labels.
+      - name: Container image gate
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          version="$(dotnet msbuild No2SQL/No2SQL.csproj -getProperty:PackageVersion)"
+          version="${version//[$'\r\n ']/}"
+          dotnet publish No2SQL/No2SQL.csproj -c Release -t:PublishContainer -p:No2SqlContainer=true \
+            -p:ContainerArchiveOutputPath="$RUNNER_TEMP/no2sql-image.tar"
+          python3 -I .github/scripts/container_image_gate.py "$RUNNER_TEMP/no2sql-image.tar" \
+            --version "$version" --min-runtime 10.0.15 --require-revision

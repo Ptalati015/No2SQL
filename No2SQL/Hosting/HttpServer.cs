@@ -74,7 +74,9 @@ internal static class HttpServer
 
             if (generatedPassword is not null)
             {
-                Console.Error.WriteLine(OwnerCredential.GeneratedNotice(generatedPassword, oauthDirectory));
+                // The one time it is shown on purpose. After this it is a secret like one set in
+                // NO2SQL_OWNER_PASSWORD: a later log line or error text that contains it is masked.
+                OwnerCredential.ShowGeneratedOnce(Console.Error, generatedPassword, oauthDirectory, SecretRedactor.Process);
             }
         }
 
@@ -88,6 +90,7 @@ internal static class HttpServer
         // the HTTP token, the owner password), exception text included. See SecretRedactor.
         RedactingTextWriter.InstallOnConsole(SecretRedactor.Process, includeStdout: true);
         SecretRedactor.Process.AddSecretVariables(Environment.GetEnvironmentVariable);
+        auth.RegisterSecrets(SecretRedactor.Process);
         var stderr = Console.Error;
         Console.SetError(Console.Out);
 

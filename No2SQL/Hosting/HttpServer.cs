@@ -6,6 +6,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.AspNetCore;
+using No2SQL.Security;
 
 namespace No2SQL.Hosting;
 
@@ -34,6 +35,8 @@ internal static class HttpServer
             return ConfigurationError;
         }
 
+        // The sign-in settings are read before the hardening settings: both use NO2SQL_PUBLIC_URL, and
+        // the sign-in rules for it are the stricter ones (https, no path), so their message is the one shown.
         if (!HttpAuthOptions.TryParse(Environment.GetEnvironmentVariable, out var auth, out error))
         {
             Console.Error.WriteLine($"[No2SQL] {error}");
@@ -46,33 +49,55 @@ internal static class HttpServer
             return ConfigurationError;
         }
 
+        if (!HttpHardeningOptions.TryParse(Environment.GetEnvironmentVariable, bindings, out var hardening, out error))
+        {
+            Console.Error.WriteLine($"[No2SQL] {error}");
+            return ConfigurationError;
+        }
+
         var exposed = bindings.Where(b => !b.IsLoopback).Select(b => b.DisplayUrl).ToList();
 
         // HTTP mode logs to stdout, the stream container platforms collect (in stdio mode stdout belongs
         // to the MCP protocol, so logs go to stderr there). The code shared with stdio writes its notices
         // and error ids with Console.Error, so that is pointed at stdout as well: one stream, in order.
         // Only a failed start-up (the refusals above, or a port that cannot be bound) is reported on stderr.
+        // Both streams mask every secret this process knows (the connection string and its password,
+        // the HTTP token, the owner password), exception text included. See SecretRedactor.
+        RedactingTextWriter.InstallOnConsole(SecretRedactor.Process, includeStdout: true);
+        SecretRedactor.Process.AddSecretVariables(Environment.GetEnvironmentVariable);
         var stderr = Console.Error;
         Console.SetError(Console.Out);
 
-        var mongoConn = No2SqlServices.ReadMongoConnectionString();
+        if (!No2SqlServices.TryReadMongoConnectionString(out var mongoConn, out var mongoError))
+        {
+            stderr.WriteLine($"[No2SQL] {mongoError}");
+            return ConfigurationError;
+        }
 
         // An empty builder on purpose: no appsettings.json, no ASPNETCORE_* or DOTNET_* variables and
         // no command-line configuration. The listen addresses come from NO2SQL_HTTP_URLS only, so the
         // check above cannot be bypassed by another configuration source adding an endpoint.
         var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
 
-        // ASP.NET Core's own categories are limited to warnings so request lines (path, query string,
-        // headers) are never logged. The level cannot be lowered from outside: there is no configuration
-        // source. The sign-in handler's base class logs every unauthenticated request at Information;
-        // the handler writes its own line with the reason instead.
-        builder.Logging.AddConsole();
+        // ASP.NET Core's own categories are limited to warnings so request lines (path and query
+        // string) are not logged. The level cannot be lowered from outside: there is no configuration source.
+        // One line per entry with a UTC timestamp, the shape container log collectors expect. There is no
+        // request or body logging (no UseHttpLogging), so Authorization, Cookie and Set-Cookie are never
+        // logged; the audit line per tool call (ToolCallAudit) is the record of what was asked.
+        // The sign-in handler's base class logs every unauthenticated request at Information; the
+        // handler writes its own line with the reason instead.
+        builder.Logging.AddSimpleConsole(console =>
+        {
+            console.SingleLine = true;
+            console.UseUtcTimestamp = true;
+            console.TimestampFormat = "yyyy-MM-ddTHH:mm:ss.fffZ ";
+        });
         builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
         builder.Logging.AddFilter(typeof(BearerAuthenticationHandler).FullName, LogLevel.Warning);
 
         builder.WebHost.UseKestrelCore().ConfigureKestrel(kestrel =>
         {
-            kestrel.AddServerHeader = false;
+            HttpHardening.ConfigureLimits(kestrel, hardening!);
             foreach (var binding in bindings)
             {
                 if (binding.IsLocalhostName)
@@ -90,7 +115,7 @@ internal static class HttpServer
             }
         });
 
-        ConfigureServices(builder.Services, mongoConn, auth);
+        ConfigureServices(builder.Services, mongoConn, auth, hardening);
 
         await using var app = builder.Build();
         ConfigurePipeline(app);
@@ -136,6 +161,11 @@ internal static class HttpServer
         }
 
         Console.Out.WriteLine($"[No2SQL] HTTP mode: MCP endpoint {McpPath} and health check {HealthPath} on {listenUrls}.");
+        Console.Out.WriteLine($"[No2SQL] HTTP hardening: {hardening!.Summary()}.");
+        foreach (var warning in hardening.Warnings)
+        {
+            Console.Out.WriteLine($"[No2SQL] WARNING: {warning}");
+        }
 
         await app.WaitForShutdownAsync();
         return 0;
@@ -166,12 +196,18 @@ internal static class HttpServer
     }
 
     /// <summary>
-    /// The services of HTTP mode: the shared No2SQL services and tools, routing, sign-in when it is
-    /// configured, and the MCP SDK's Streamable HTTP transport.
+    /// The services of HTTP mode: the shared No2SQL services and tools, routing, the hardening layer
+    /// (<see cref="HttpHardening"/>), sign-in when it is configured, and the MCP SDK's Streamable HTTP
+    /// transport.
     /// </summary>
-    public static void ConfigureServices(IServiceCollection services, string? mongoConnectionString, HttpAuthOptions auth)
+    /// <param name="auth">The sign-in settings. Required on purpose: there is no default that could
+    /// leave /mcp open by omission. Pass <see cref="HttpAuthOptions.None"/> for anonymous HTTP mode.</param>
+    /// <param name="hardening">Null means the defaults for the default listen address.</param>
+    public static void ConfigureServices(
+        IServiceCollection services, string? mongoConnectionString, HttpAuthOptions auth, HttpHardeningOptions? hardening = null)
     {
         services.AddRoutingCore();
+        services.AddHttpHardening(hardening ?? HttpHardeningOptions.Defaults);
         services.AddNo2SqlHttpAuth(auth);
         services
             .AddNo2SqlServices(mongoConnectionString)
@@ -181,21 +217,28 @@ internal static class HttpServer
     }
 
     /// <summary>
-    /// The whole request pipeline: routing, sign-in when it is configured, the MCP endpoint, the health
-    /// check and (with an identity provider) the protected resource metadata. There is deliberately no
-    /// developer exception page, no static files, no HTTPS redirection and no request logging.
+    /// The whole request pipeline: the hardening layer around routing (see <see cref="HttpHardening"/>
+    /// for the order), sign-in when it is configured, the MCP endpoint, the health check and (with an
+    /// identity provider) the protected resource metadata. Any other path is a 404 with an empty body.
+    /// There is deliberately no developer exception page, no static files, no HTTPS redirection, no
+    /// CORS and no request logging.
     /// </summary>
     public static void ConfigurePipeline(IApplicationBuilder app)
     {
         var auth = app.ApplicationServices.GetRequiredService<HttpAuthOptions>();
 
-        app.UseRouting();
-        if (auth.RequiresSignIn)
-        {
-            app.UseAuthentication();
-            app.UseAuthorization();
-        }
+        app.UseHttpHardeningBeforeRouting();
 
+        // Sign-in runs inside the hardening layer, after the rate limiter and before the body-size
+        // step: guessing tokens is rate limited, and only a signed-in caller can make the server
+        // buffer a request body.
+        app.UseHttpHardeningAfterRouting(signIn: auth.RequiresSignIn
+            ? static pipeline =>
+            {
+                pipeline.UseAuthentication();
+                pipeline.UseAuthorization();
+            }
+            : null);
         app.UseEndpoints(endpoints =>
         {
             // Liveness only: no authentication, no MongoDB call, a fixed body.
@@ -204,7 +247,7 @@ internal static class HttpServer
                 context.Response.ContentType = "application/json";
                 context.Response.Headers.CacheControl = "no-store";
                 return context.Response.WriteAsync(HealthBody);
-            });
+            }).WithRequestTimeout("health");
 
             var mcp = endpoints.MapMcp(McpPath);
             if (auth.RequiresSignIn)

@@ -102,7 +102,10 @@ public sealed class JwtAuthTests : IDisposable
         foreach (var path in new[] { "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource" })
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, path);
-            request.Headers.Host = "evil.example";   // never used: every URL comes from NO2SQL_PUBLIC_URL
+            // A Host the server accepts that is not the public host. It is never used: every URL comes
+            // from NO2SQL_PUBLIC_URL. (A Host outside the accepted list does not get this far; the
+            // hardening layer answers it 400, see HttpHardeningTests.)
+            request.Headers.Host = "127.0.0.1";
             using var response = await _client.SendAsync(request, Cancel);
             var body = await response.Content.ReadAsStringAsync(Cancel);
 

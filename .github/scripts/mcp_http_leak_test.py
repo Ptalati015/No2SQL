@@ -8,7 +8,9 @@ headers and body):
 Run 1 reads the connection string from NO2SQL_MONGO_FILE (a valid string for an
 unreachable server, with a secret password and a trailing newline) while
 NO2SQL_MONGO holds a different, malformed secret: the file must win. The
-NO2SQL_HTTP_TOKEN and NO2SQL_OWNER_PASSWORD variables hold canaries. The token
+NO2SQL_HTTP_TOKEN and NO2SQL_OWNER_PASSWORD variables hold canaries. The owner
+password belongs to the built-in sign-in (P2-5), so that is on as well, with its
+data directory in the run's temporary directory. The token
 turns sign-in on (P2-4): /mcp without it, and with another canary as the bearer
 token, must answer 401. Every other request is signed in with the token and
 carries a Cookie canary, and some carry a canary in tool arguments that are not
@@ -81,7 +83,8 @@ def free_port():
 
 def base_env():
     env = dict(os.environ)
-    for name in ("NO2SQL_MONGO", "NO2SQL_MONGO_FILE", "NO2SQL_HTTP_TOKEN", "NO2SQL_OWNER_PASSWORD"):
+    for name in ("NO2SQL_MONGO", "NO2SQL_MONGO_FILE", "NO2SQL_HTTP_TOKEN", "NO2SQL_OWNER_PASSWORD",
+                 "NO2SQL_OAUTH_BUILTIN", "NO2SQL_OAUTH_AUTHORITY", "NO2SQL_PUBLIC_URL", "NO2SQL_DATA_DIR"):
         env.pop(name, None)
     env["NO2SQL_TRANSPORT"] = "http"
     return env
@@ -91,7 +94,8 @@ class HttpServer:
     def __init__(self, command, env, timeout):
         self.timeout = timeout
         self.port = free_port()
-        env = dict(env)
+        # "{port}" in a value stands for the port chosen here (the public URL needs it).
+        env = {name: value.replace("{port}", str(self.port)) for name, value in env.items()}
         env["NO2SQL_HTTP_URLS"] = f"http://127.0.0.1:{self.port}"
         self.proc = subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -245,7 +249,12 @@ def run_with_secret_file(command, args):
         env["NO2SQL_MONGO"] = env_conn
         env["NO2SQL_MONGO_FILE"] = secret_file
         env["NO2SQL_HTTP_TOKEN"] = hidden["NO2SQL_HTTP_TOKEN"]
+        # The owner password is only accepted together with the built-in sign-in, which needs a public
+        # URL (plain http is allowed for a loopback address) and a data directory it can write.
         env["NO2SQL_OWNER_PASSWORD"] = hidden["NO2SQL_OWNER_PASSWORD"]
+        env["NO2SQL_OAUTH_BUILTIN"] = "true"
+        env["NO2SQL_PUBLIC_URL"] = "http://127.0.0.1:{port}"
+        env["NO2SQL_DATA_DIR"] = os.path.join(directory, "data")
 
         server = HttpServer(command, env, args.timeout)
         server.wait_until_up()

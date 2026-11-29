@@ -24,12 +24,18 @@ internal static class ToolCallAudit
     // Long enough for any MongoDB name, short enough that one call cannot flood the log.
     internal const int MaxValueLength = 128;
 
+    // The caller id comes from sign-in, not from the request, and sign-in keeps it to this length. It is
+    // written in full: cut short, two callers with the same first characters would look like one.
+    internal const int MaxCallerLength = BearerAuthenticationHandler.MaxSubjectLength;
+
     public static IMcpServerBuilder WithToolCallAudit(this IMcpServerBuilder builder) =>
         builder.WithRequestFilters(filters => filters.AddCallToolFilter(next => async (context, cancellationToken) =>
         {
             var services = context.Services;
             var clock = services?.GetService<TimeProvider>() ?? TimeProvider.System;
             var logger = services?.GetService<ILoggerFactory>()?.CreateLogger(Category);
+            // Tests register their own. Product code registers none; one that did would have to be the
+            // instance the console writer uses (SecretRedactor.Process), or the line would miss secrets.
             var redactor = services?.GetService<SecretRedactor>() ?? SecretRedactor.Process;
             var started = clock.GetTimestamp();
             var outcome = "exception";
@@ -54,7 +60,7 @@ internal static class ToolCallAudit
                         Quote(context.Params?.Name, redactor),
                         Quote(StringArgument(arguments, DatabaseArgument), redactor),
                         Quote(StringArgument(arguments, CollectionArgument), redactor),
-                        Quote(CallerId(context.User), redactor),
+                        Quote(CallerId(context.User), redactor, MaxCallerLength),
                         outcome,
                         (long)clock.GetElapsedTime(started).TotalMilliseconds);
                 }
@@ -88,7 +94,7 @@ internal static class ToolCallAudit
     // masks secrets in the finished line, but by then the value may be cut, or escaped (JSON encoding
     // writes + as \u002B, as it does ' & < > " ` and non-ASCII), and no longer match. So the raw value
     // is masked first, then cut, then encoded.
-    internal static string Quote(string? value, SecretRedactor redactor)
+    internal static string Quote(string? value, SecretRedactor redactor, int maxLength = MaxValueLength)
     {
         if (value is null)
         {
@@ -96,9 +102,9 @@ internal static class ToolCallAudit
         }
 
         value = redactor.Redact(value);
-        if (value.Length > MaxValueLength)
+        if (value.Length > maxLength)
         {
-            value = value[..MaxValueLength] + "...";
+            value = value[..maxLength] + "...";
         }
 
         return $"\"{JsonEncodedText.Encode(value)}\"";

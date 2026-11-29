@@ -110,6 +110,24 @@ public sealed class JwtAuthTests : IDisposable
         Assert.DoesNotContain(_logs.Lines, line => line.Contains(token) || line.Contains(token.Split('.')[2]));
     }
 
+    // The longest subject sign-in keeps is written in full: cut at the 128 characters of a request
+    // value, two callers with the same first 128 characters would look like one in the log.
+    [Fact]
+    public async Task The_audit_line_writes_the_longest_subject_in_full_and_never_a_longer_one()
+    {
+        var longest = new string('a', 128) + new string('b', BearerAuthenticationHandler.MaxSubjectLength - 128);
+
+        var reply = await CallAsync(_idp.Token(issuedAt: Now, subject: longest));
+        var tooLong = await CallAsync(_idp.Token(issuedAt: Now, subject: longest + "c"));
+
+        Assert.Equal(HttpStatusCode.OK, reply.Http.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, tooLong.Http.StatusCode);
+        var audit = _logs.Lines.Where(line => line.Contains(ToolCallAudit.Category)).ToList();
+        Assert.Equal(2, audit.Count);
+        Assert.Contains($"caller=\"{longest}\" outcome=ok", audit[0]);
+        Assert.Contains("caller=\"identity-provider\" outcome=ok", audit[1]);
+    }
+
     [Fact]
     public async Task The_resource_metadata_has_exactly_the_agreed_keys_from_configuration()
     {
@@ -225,6 +243,18 @@ public sealed class JwtAuthTests : IDisposable
         var reply = await CallAsync(TokenWithAudience(JsonNode.Parse(audienceJson)));
 
         AssertInvalidToken(reply);
+    }
+
+    [Fact]
+    public async Task An_expired_token_is_logged_as_expired_even_when_its_nbf_is_after_its_exp()
+    {
+        var payload = JsonNode.Parse(TestIdentityProvider.GoodPayload(Now))!;
+        payload["nbf"] = new DateTimeOffset(Now).ToUnixTimeSeconds();
+        payload["exp"] = new DateTimeOffset(Now.AddSeconds(-61)).ToUnixTimeSeconds();
+        var token = _idp.SignedWithHeader("""{"alg":"ES256","kid":"ec-1","typ":"at+jwt"}""", payload.ToJsonString());
+
+        AssertInvalidToken(await CallAsync(token));
+        Assert.Contains(_logs.Lines, line => line.Contains("the access token has expired"));
     }
 
     // A good token whose "aud" is exactly this JSON value.

@@ -21,7 +21,9 @@ public sealed class OAuthRegistrationTests : IDisposable
     [Fact]
     public async Task Authorization_server_metadata_is_exactly_the_R2_key_set_from_configuration()
     {
-        foreach (var (header, value) in new[] { ("Host", "evil.example"), ("X-Forwarded-Host", "evil.example"), ("X-Forwarded-Proto", "http") })
+        // The Host is one the server accepts that is not the public host. A Host outside the accepted
+        // list does not get this far: the hardening layer answers it 400 (see OAuthBehindHardeningTests).
+        foreach (var (header, value) in new[] { ("Host", "127.0.0.1"), ("X-Forwarded-Host", "evil.example"), ("X-Forwarded-Proto", "http") })
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, OAuthServerEndpoints.AuthorizationServerMetadataPath);
             request.Headers.TryAddWithoutValidation(header, value);

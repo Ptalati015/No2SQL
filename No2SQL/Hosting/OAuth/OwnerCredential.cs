@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json.Serialization;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
+using No2SQL.Security;
 
 namespace No2SQL.Hosting.OAuth;
 
@@ -84,6 +85,17 @@ internal sealed class OwnerCredential
         "[No2SQL] Container logs keep this notice; set NO2SQL_OWNER_PASSWORD instead if that matters.",
         "[No2SQL] For a new password, set NO2SQL_OWNER_PASSWORD, or delete that file and restart.",
         "[No2SQL] ======================================================================");
+
+    /// <summary>
+    /// Writes the notice for a newly generated password and then makes the password a secret for the log
+    /// redactor, in that order. From then on any log line or error text that contains it is masked, as
+    /// for a password set in NO2SQL_OWNER_PASSWORD. Registered first, the notice itself would be masked.
+    /// </summary>
+    public static void ShowGeneratedOnce(TextWriter output, string password, OAuthDataDirectory directory, SecretRedactor redactor)
+    {
+        output.WriteLine(GeneratedNotice(password, directory));
+        redactor.Add(password);
+    }
 
     public override string ToString() => nameof(OwnerCredential);
 }

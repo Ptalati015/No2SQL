@@ -15,6 +15,10 @@ value or the fake password shows up in any stdout or stderr output. With
 tool results with `isError: true`, so clients can tell they failed, and
 test_connectivity must succeed without MongoDB. Run 3 uses a malformed connection
 string (fails parsing) carrying a secret password, which must not leak either.
+With --require-discover, run 4 repeats the no-MongoDB and malformed checks over
+server/discover. Run 5 sets NO2SQL_ALLOWED_DATABASES and asks for a database outside it and for a system
+database: the tool results must say why (the allow-list or the system-database block), name
+only the requested database, never the allowed ones, and the reason must still reach stderr.
 
 Usage:
   mcp_smoke_test.py [--expected-tools N] [--require-annotations] [--require-tool-errors]
@@ -32,6 +36,9 @@ import threading
 import time
 
 PROTOCOL_VERSION = "2025-06-18"
+# Clients on this revision skip initialize: server/discover first, then _meta on every request.
+DISCOVER_PROTOCOL_VERSION = "2026-07-28"
+CLIENT_INFO = {"name": "no2sql-ci-smoke", "version": "1.0"}
 
 # Annotation values every No2SQL tool must declare (spec MCP-3).
 REQUIRED_ANNOTATIONS = {
@@ -68,6 +75,7 @@ class StdioServer:
         self.stdout_lines = []
         self.stderr_lines = []
         self.next_id = 1
+        self.meta = None  # set by discover(); then sent as params._meta on every request
         self._stdout_done = threading.Thread(target=self._pump_stdout, daemon=True)
         self._stderr_done = threading.Thread(target=self._pump_stderr, daemon=True)
         self._stdout_done.start()
@@ -107,6 +115,8 @@ class StdioServer:
         request_id = self.next_id
         self.next_id += 1
         message = {"jsonrpc": "2.0", "id": request_id, "method": method}
+        if self.meta is not None:
+            params = dict(params or {}, _meta=self.meta)
         if params is not None:
             message["params"] = params
         self.send(message)
@@ -142,10 +152,22 @@ class StdioServer:
         init = self.request("initialize", {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": {"name": "no2sql-ci-smoke", "version": "1.0"},
+            "clientInfo": CLIENT_INFO,
         })["result"]
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         return init
+
+    def discover(self):
+        """Talk like a 2026-07-28 client: server/discover, no initialize, _meta on every request."""
+        self.meta = {
+            "io.modelcontextprotocol/protocolVersion": DISCOVER_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientInfo": CLIENT_INFO,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+        result = self.request("server/discover")["result"]
+        if DISCOVER_PROTOCOL_VERSION not in result.get("supportedVersions", []):
+            self.die(f"server/discover does not offer {DISCOVER_PROTOCOL_VERSION}: {json.dumps(result)[:300]}")
+        return result
 
     def shutdown(self):
         """Close stdin like a client would and require a clean exit."""
@@ -299,12 +321,93 @@ def run_with_malformed_mongo(command, args):
                       f"run 3 ({label})")
 
 
+def run_with_discover(command, args):
+    """Run 4: the server/discover path that current clients (Claude Code, OpenAI Agents SDK) use.
+    No MongoDB first, then each malformed NO2SQL_MONGO, with the same error and leak checks."""
+    canary = "no2sql-canary-" + secrets.token_hex(12)
+    env = base_env()
+    env["NO2SQL_SMOKE_CANARY"] = canary
+    server = StdioServer(command, env, args.timeout)
+    found = server.discover()
+    name = found.get("_meta", {}).get("io.modelcontextprotocol/serverInfo", {}).get("name")
+    print(f"server/discover OK: {name} ({DISCOVER_PROTOCOL_VERSION})")
+    tools = server.request("tools/list")["result"]["tools"]
+    check_tools(tools, args.expected_tools, args.require_annotations)
+    result = server.request("tools/call", {"name": "test_connectivity", "arguments": {}}, allow_error=True)
+    if "error" in result or result["result"].get("isError"):
+        server.die(f"test_connectivity failed on the discover path: {json.dumps(result)[:300]}")
+    result = server.request("tools/call", {"name": MONGO_TOOL, "arguments": {}}, allow_error=True)
+    check_tool_error(server, result, f"discover: tools/call {MONGO_TOOL} without MongoDB", args.require_tool_errors)
+    server.shutdown()
+    print("run 4 (discover, no MongoDB): clean exit")
+    check_no_leak(server, {"canary environment value": canary}, "run 4 (discover, no MongoDB)")
+
+    for label, template in MALFORMED_MONGO_VARIANTS:
+        fake_pw = secrets.token_hex(16)
+        conn = template.format(pw=fake_pw)
+        env = base_env()
+        env["NO2SQL_MONGO"] = conn
+        server = StdioServer(command, env, args.timeout)
+        server.discover()
+        result = server.request("tools/call", {"name": MONGO_TOOL, "arguments": {}}, allow_error=True)
+        check_tool_error(server, result, f"discover: tools/call {MONGO_TOOL} with malformed NO2SQL_MONGO ({label})",
+                         args.require_tool_errors)
+        server.shutdown()
+        print(f"run 4 (discover, malformed NO2SQL_MONGO, {label}): clean exit")
+        check_no_leak(server, {"MongoDB password": fake_pw, "MongoDB connection string": conn},
+                      f"run 4 (discover, {label})")
+
+
+# A tool that takes a database name, for the allow-list checks.
+DATABASE_TOOL = "generate_sql_schema"
+
+
+def run_with_allow_list(command, args):
+    allowed = ["smoke_allowed_" + secrets.token_hex(4), "smoke_other_" + secrets.token_hex(4)]
+    refused = "smoke_refused_" + secrets.token_hex(4)
+    env = base_env()
+    # Unreachable on purpose: the policy check must answer before any MongoDB call.
+    env["NO2SQL_MONGO"] = "mongodb://127.0.0.1:9/?serverSelectionTimeoutMS=2000&connectTimeoutMS=2000"
+    env["NO2SQL_ALLOWED_DATABASES"] = ",".join(allowed)
+    env.pop("NO2SQL_BLOCK_SYSTEM_DATABASES", None)
+
+    server = StdioServer(command, env, args.timeout)
+    server.handshake()
+    cases = [
+        (refused, f"Database '{refused}' is not in NO2SQL_ALLOWED_DATABASES on this server."),
+        ("admin", "Database 'admin' is a MongoDB system database, and this server blocks system databases"),
+    ]
+    for database, expected in cases:
+        label = f"tools/call {DATABASE_TOOL} for '{database}' with an allow-list"
+        result = server.request("tools/call", {"name": DATABASE_TOOL, "arguments": {"databaseName": database}},
+                                allow_error=True)
+        check_tool_error(server, result, label, require_tool_errors=True)
+        text = " ".join(item.get("text", "") for item in result["result"].get("content", []))
+        if expected not in text:
+            server.die(f"{label}: expected {expected!r} in the tool result, got {text[:300]!r}")
+        for name in allowed:
+            if name in text:
+                server.die(f"{label}: the tool result lists an allowed database name")
+        if "error id" not in text:
+            server.die(f"{label}: the tool result has no error id to match the server log")
+        print(f"{label}: says why, lists no allowed name")
+    server.shutdown()
+
+    stderr = server.output()
+    for line in (f"Database '{refused}' is not in NO2SQL_ALLOWED_DATABASES.", "Database 'admin' is blocked by policy."):
+        if line not in stderr:
+            server.die(f"run 5: stderr no longer has {line!r}")
+    print("run 5 (allow-list and system databases): clean exit, reasons still on stderr")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--expected-tools", type=int, default=10)
     parser.add_argument("--require-annotations", action="store_true")
     parser.add_argument("--require-tool-errors", action="store_true",
                         help="failing MongoDB tool calls must return isError: true")
+    parser.add_argument("--require-discover", action="store_true",
+                        help=f"also run the server/discover ({DISCOVER_PROTOCOL_VERSION}) path")
     parser.add_argument("--timeout", type=float, default=45, help="seconds to wait for each response")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -315,6 +418,9 @@ def main():
     run_without_mongo(command, args)
     run_with_fake_mongo(command, args)
     run_with_malformed_mongo(command, args)
+    if args.require_discover:
+        run_with_discover(command, args)
+    run_with_allow_list(command, args)
     print("MCP smoke test passed")
 
 

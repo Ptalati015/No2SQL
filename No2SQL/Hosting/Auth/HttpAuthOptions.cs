@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
+using No2SQL.Security;
 
 namespace No2SQL.Hosting;
 
@@ -216,6 +217,18 @@ internal sealed partial record HttpAuthOptions
         };
         error = null;
         return true;
+    }
+
+    /// <summary>
+    /// Makes the secrets among these settings known to the log redactor, as sign-in uses them. The
+    /// redactor also reads the variables themselves, but the token is trimmed here, so the value that is
+    /// compared with a caller's token can differ from the raw variable. A secret added to these settings
+    /// later belongs here as well.
+    /// </summary>
+    public void RegisterSecrets(SecretRedactor redactor)
+    {
+        redactor.Add(StaticToken);
+        redactor.Add(OwnerPassword);
     }
 
     // The compiler-generated ToString would print the static token and the owner password. This one only

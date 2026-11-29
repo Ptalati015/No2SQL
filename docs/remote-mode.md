@@ -74,7 +74,7 @@ export NO2SQL_PUBLIC_URL='https://no2sql.example.com'
 [No2SQL]     <24 random letters and digits>
 ```
 
-Put it in a password manager. Only its SHA-256 hash is kept, in `owner-password.json` in the data directory. To get a new password, delete that file and restart, or set `NO2SQL_OWNER_PASSWORD`. If you'd rather set your own, run this line on its own before you start No2SQL:
+Put it in a password manager. Only its SHA-256 hash is kept, in `owner-password.json` in the data directory, so after a restart nobody can show it to you again. If you want a password you choose and control, set `NO2SQL_OWNER_PASSWORD` instead. To get a new password, delete that file and restart, or set `NO2SQL_OWNER_PASSWORD`. If you'd rather set your own, run this line on its own before you start No2SQL:
 
 ```sh
 printf 'Owner password (12+ characters): '; stty -echo; IFS= read -r NO2SQL_OWNER_PASSWORD; stty echo; echo; export NO2SQL_OWNER_PASSWORD

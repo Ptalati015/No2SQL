@@ -96,13 +96,48 @@ public sealed class JwtAuthTests : IDisposable
         Assert.Null(reply.Message);
     }
 
+    // P2-7's audit line (ToolCallAudit) takes its caller from the signed-in user.
+    [Fact]
+    public async Task The_audit_line_names_the_caller_by_the_subject_of_the_access_token()
+    {
+        var token = _idp.Token(issuedAt: Now);
+
+        var reply = await CallAsync(token);
+
+        Assert.Equal(HttpStatusCode.OK, reply.Http.StatusCode);
+        var audit = Assert.Single(_logs.Lines, line => line.Contains(ToolCallAudit.Category));
+        Assert.Contains("tool=\"test_connectivity\" database=- collection=- caller=\"owner\" outcome=ok", audit);
+        Assert.DoesNotContain(_logs.Lines, line => line.Contains(token) || line.Contains(token.Split('.')[2]));
+    }
+
+    // The longest subject sign-in keeps is written in full: cut at the 128 characters of a request
+    // value, two callers with the same first 128 characters would look like one in the log.
+    [Fact]
+    public async Task The_audit_line_writes_the_longest_subject_in_full_and_never_a_longer_one()
+    {
+        var longest = new string('a', 128) + new string('b', BearerAuthenticationHandler.MaxSubjectLength - 128);
+
+        var reply = await CallAsync(_idp.Token(issuedAt: Now, subject: longest));
+        var tooLong = await CallAsync(_idp.Token(issuedAt: Now, subject: longest + "c"));
+
+        Assert.Equal(HttpStatusCode.OK, reply.Http.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, tooLong.Http.StatusCode);
+        var audit = _logs.Lines.Where(line => line.Contains(ToolCallAudit.Category)).ToList();
+        Assert.Equal(2, audit.Count);
+        Assert.Contains($"caller=\"{longest}\" outcome=ok", audit[0]);
+        Assert.Contains("caller=\"identity-provider\" outcome=ok", audit[1]);
+    }
+
     [Fact]
     public async Task The_resource_metadata_has_exactly_the_agreed_keys_from_configuration()
     {
         foreach (var path in new[] { "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-protected-resource" })
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, path);
-            request.Headers.Host = "evil.example";   // never used: every URL comes from NO2SQL_PUBLIC_URL
+            // A Host the server accepts that is not the public host. It is never used: every URL comes
+            // from NO2SQL_PUBLIC_URL. (A Host outside the accepted list does not get this far; the
+            // hardening layer answers it 400, see HttpHardeningTests.)
+            request.Headers.Host = "127.0.0.1";
             using var response = await _client.SendAsync(request, Cancel);
             var body = await response.Content.ReadAsStringAsync(Cancel);
 

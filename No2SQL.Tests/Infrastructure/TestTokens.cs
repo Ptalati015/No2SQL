@@ -59,12 +59,13 @@ internal sealed class TestIdentityProvider
         string scopeClaim = "scope",
         DateTime? expires = null,
         DateTime? issuedAt = null,
-        SigningCredentials? signing = null)
+        SigningCredentials? signing = null,
+        string subject = "owner")
     {
         var now = issuedAt ?? DateTime.UtcNow;
         var claims = new Dictionary<string, object>
         {
-            ["sub"] = "owner",
+            ["sub"] = subject,
             ["aud"] = audience ?? McpUrl,
             ["client_id"] = "test-client",
         };

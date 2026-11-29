@@ -32,7 +32,7 @@ internal sealed class BearerAuthenticationHandler(
     private readonly ILogger _log = loggerFactory.CreateLogger("No2SQL.Auth");
 
     // Longest identity-provider "sub" copied onto the caller; anything longer or with control characters is not.
-    private const int MaxSubjectLength = 256;
+    internal const int MaxSubjectLength = 256;
 
     // Hash of the static token, so the comparison takes the same time whatever the presented length.
     private readonly byte[]? _staticTokenHash = auth.StaticToken is null ? null : SHA256.HashData(Encoding.UTF8.GetBytes(auth.StaticToken));

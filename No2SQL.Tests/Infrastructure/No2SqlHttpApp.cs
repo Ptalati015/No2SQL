@@ -25,10 +25,15 @@ internal sealed class No2SqlHttpApp : IDisposable
 
     /// <param name="configureTestServices">Runs after the application's own registrations, so it can replace them.</param>
     /// <param name="mongoConnectionString">What NO2SQL_MONGO would hold. Null means "not set".</param>
+    /// <param name="hardening">The P2-6 settings. Null means the defaults for the default listen address.</param>
     /// <param name="auth">The sign-in settings. Null means none (anonymous HTTP mode).</param>
-    public No2SqlHttpApp(Action<IServiceCollection>? configureTestServices = null, string? mongoConnectionString = null, HttpAuthOptions? auth = null)
+    public No2SqlHttpApp(
+        Action<IServiceCollection>? configureTestServices = null,
+        string? mongoConnectionString = null,
+        HttpHardeningOptions? hardening = null,
+        HttpAuthOptions? auth = null)
     {
-        _factory = new Factory(mongoConnectionString, auth ?? HttpAuthOptions.None, configureTestServices);
+        _factory = new Factory(mongoConnectionString, configureTestServices, hardening, auth ?? HttpAuthOptions.None);
     }
 
     /// <summary>The application's service provider.</summary>
@@ -43,8 +48,9 @@ internal sealed class No2SqlHttpApp : IDisposable
 
     public void Dispose() => _factory.Dispose();
 
-    // Program is internal to No2SQL, so the factory is nested here rather than exposed.
-    private sealed class Factory(string? mongoConnectionString, HttpAuthOptions auth, Action<IServiceCollection>? configureTestServices)
+    // Program is internal to No2SQL, so the factory stays internal and this class wraps it.
+    private sealed class Factory(
+        string? mongoConnectionString, Action<IServiceCollection>? configureTestServices, HttpHardeningOptions? hardening, HttpAuthOptions auth)
         : WebApplicationFactory<Program>
     {
         // No2SQL's entry point decides between stdio and HTTP from the command line and builds its
@@ -53,7 +59,7 @@ internal sealed class No2SqlHttpApp : IDisposable
         protected override IHostBuilder CreateHostBuilder() =>
             new HostBuilder().ConfigureWebHost(web =>
             {
-                web.ConfigureServices(services => HttpServer.ConfigureServices(services, mongoConnectionString, auth));
+                web.ConfigureServices(services => HttpServer.ConfigureServices(services, mongoConnectionString, auth, hardening));
                 web.Configure(HttpServer.ConfigurePipeline);
             });
 

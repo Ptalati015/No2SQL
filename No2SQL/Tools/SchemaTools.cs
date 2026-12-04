@@ -462,9 +462,14 @@ internal class SchemaTools
         return false;
     }
 
-    private static string SanitizeLabel(string input)
+    private static string SanitizeLabel(string input) => SanitizeLabel(input, SecretRedactor.Process);
+
+    // A caller can paste a secret into a database or collection name. The console writer masks secrets
+    // in the finished line, but a trimmed, whitespace-replaced or cut copy no longer matches, so the raw
+    // value is masked first.
+    internal static string SanitizeLabel(string input, SecretRedactor redactor)
     {
-        var trimmed = input.Trim();
+        var trimmed = redactor.Redact(input).Trim();
         if (trimmed.Length == 0)
         {
             return "(empty)";

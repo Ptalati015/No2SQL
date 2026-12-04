@@ -20,7 +20,7 @@ Remote mode: host No2SQL yourself and use it from ChatGPT, claude.ai and the Ope
 - Console log entries are now single-line, including stdio stderr. The stdio protocol on stdout is unchanged (#63).
 - A refused database now says why: not in `NO2SQL_ALLOWED_DATABASES`, or a blocked system database (#69). The MongoDB setup messages name `NO2SQL_MONGO_FILE` as well as `NO2SQL_MONGO` (#72).
 - ModelContextProtocol SDK 1.2.0 → 2.4.0 (#55). MongoDB.Driver and MongoDB.Bson 3.8.0 → 3.14.1 (#65).
-- The executables are about 31% bigger (linux-x64 83 → 109 MB), because they now bundle ASP.NET Core for HTTP mode.
+- The executables are about a third bigger (linux-x64 83 → 111 MB), because they now bundle ASP.NET Core for HTTP mode.
 
 ### Fixed
 - A connection string whose `compressors=` list starts with `zlib` made every MongoDB tool fail in 1.0.1 to 1.1.2. Fixed by the driver update (#65).

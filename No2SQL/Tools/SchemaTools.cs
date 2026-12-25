@@ -119,7 +119,7 @@ internal class SchemaTools
 
 
     [McpServerTool(Title = "Infer relationships", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Infers relationships by matching the values of ID-like fields against the _id values of other collections, or against a unique field named after the collection (teacherId in Teachers) when the field's name ends with it. Returns each source collection, target collection, field, the target field when it is not _id, and a confidence percentage; use it to see which foreign keys the SQL schema will get.")]
+    [Description("Infers relationships by matching the values of ID-like fields against the _id values of other collections. It also matches a field whose name ends with another collection's own key field, such as chairTeacherId against teacherId in Teachers, or userId against id in users, when that key has a different value in every sampled document. Returns, for each match, the source collection, target collection and field, the target field when it is not _id, and a confidence percentage; use it to see which foreign keys generate_sql_schema will try to create.")]
     public async Task<CallToolResult> CompareIdFieldsToIds(
         [Description("Name of the MongoDB database to analyze. Use list_databases to see the names you can use.")] string databaseName,
         CancellationToken cancellationToken = default)
@@ -151,7 +151,7 @@ internal class SchemaTools
     }
 
     [McpServerTool(Title = "Generate SQL schema", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Generates a SQL script (CREATE TABLE, indexes and foreign keys) for a MongoDB database from sampled documents and inferred relationships. Returns the script as text; use generate_sql_schema_advanced to add or correct relationships yourself.")]
+    [Description("Generates a SQL script (CREATE TABLE, indexes and foreign keys) for a MongoDB database from sampled documents and inferred relationships. Returns the script as text. When it leaves something out or changes it, such as a foreign key it cannot create or a column type, the script starts with a -- NOTES block that says what and why; use generate_sql_schema_advanced to add or correct relationships yourself.")]
     public async Task<CallToolResult> GenerateSqlSchema(
         [Description("Name of the MongoDB database to analyze. Use list_databases to see the names you can use.")] string databaseName,
         CancellationToken cancellationToken = default)
@@ -174,7 +174,7 @@ internal class SchemaTools
     }
 
     [McpServerTool(Title = "Generate SQL schema (advanced)", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Generates the SQL schema like generate_sql_schema, but also applies relationships you supply. Returns a JSON object with tables, foreign keys, indexes and the full script; use it when inferred relationships are missing or wrong.")]
+    [Description("Generates the SQL schema like generate_sql_schema, but also applies relationships you supply. Returns a JSON object with tables (each with its unique columns), foreign keys, indexes, notes (what the script leaves out or changes, and why) and the full script; use it when inferred relationships are missing or wrong.")]
     public async Task<CallToolResult> GenerateSqlSchemaAdvanced(
         [Description("Name of the MongoDB database to analyze. Use list_databases to see the names you can use.")] string databaseName,
         [Description("Optional relationships to add to the inferred ones. Each item names fromCollection, fromField, toCollection and toField, and replaces any inferred relationship on the same fromCollection and fromField. Leave empty to use inferred relationships only.")] List<UserRelationshipOverride>? overrides = null,

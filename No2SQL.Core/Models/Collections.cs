@@ -17,6 +17,13 @@ namespace No2SQL.Core.Models
         public Dictionary<string, List<string>> SampleValues { get; set; } = new();
 
         public bool IsEmbedded { get; set; } = false;
+
+        // Field name → length of the longest sampled string value. Only fields that held a string.
+        public Dictionary<string, int> MaxStringLength { get; set; } = new();
+
+        // Fields that hold a different, non-null, single value in every sampled document.
+        // Only these can be the target of a foreign key besides the primary key.
+        public HashSet<string> UniqueFields { get; set; } = new();
     }
 
 

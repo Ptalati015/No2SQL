@@ -119,7 +119,7 @@ internal class SchemaTools
 
 
     [McpServerTool(Title = "Infer relationships", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Infers relationships by matching the values of ID-like fields against the _id values of other collections. Returns each source collection, target collection, field and a confidence percentage; use it to see which foreign keys the SQL schema will get.")]
+    [Description("Infers relationships by matching the values of ID-like fields against the _id values of other collections, or against a unique field named after the collection (teacherId in Teachers) when the field's name ends with it. Returns each source collection, target collection, field, the target field when it is not _id, and a confidence percentage; use it to see which foreign keys the SQL schema will get.")]
     public async Task<CallToolResult> CompareIdFieldsToIds(
         [Description("Name of the MongoDB database to analyze. Use list_databases to see the names you can use.")] string databaseName,
         CancellationToken cancellationToken = default)
@@ -138,7 +138,9 @@ internal class SchemaTools
             var output = $"Inferred Relationships by comparing Id Like fields to _id values for database '{databaseName}':\n" +
                 string.Join("\n", res.Select(r =>
                     $"- '{r.FromCollection}' -> To Collection '{r.ToCollection}' " +
-                    $"via Field '{r.FieldName}' ({r.Confidence:P2})"));
+                    $"via Field '{r.FieldName}'" +
+                    (string.IsNullOrWhiteSpace(r.ToField) ? "" : $" matching its Field '{r.ToField}'") +
+                    $" ({r.Confidence:P2})"));
             return Success(output);
         }
         catch (Exception ex)

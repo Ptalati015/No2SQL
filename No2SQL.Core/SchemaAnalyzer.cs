@@ -116,8 +116,6 @@ public partial class SchemaAnalyzer
         var collections = await db.ListCollectionNamesAsync(cancellationToken: cancellationToken);
         var collectionNames = await collections.ToListAsync(cancellationToken);
 
-        var fkPattern = MyRegex();
-
         var result = new Dictionary<string, SampledCollection>();
 
         foreach (var name in collectionNames)
@@ -129,62 +127,181 @@ public partial class SchemaAnalyzer
                                 .Limit(300)
                                 .ToListAsync(cancellationToken);
 
-            var sampled = new SampledCollection
-            {
-                Name = name,
-                Documents = docs
-            };
-
-            if (docs.Count == 0)
-            {
-                result[name] = sampled;
-                continue;
-            }
-
-            // Detect PK field from first doc
-            sampled.PrimaryKeyField = Util.DetectPrimaryKeyField(docs[0]);
-
-            // Extract PK values
-            if (sampled.PrimaryKeyField != null)
-            {
-                sampled.PrimaryKeyValues = docs
-                    .Where(d => d.Contains(sampled.PrimaryKeyField))
-                    .Select(d => Util.NormalizeId(d.GetValue(sampled.PrimaryKeyField)))
-                    .Where(v => v is not null)
-                    .Select(v => v!)
-                    .ToHashSet();
-            }
-
-            // Discover ID-like fields
-            foreach (var doc in docs)
-            {
-                foreach (var element in doc.Elements)
-                {
-                    if (fkPattern.IsMatch(element.Name))
-                    {
-                        sampled.IdLikeFields.Add(element.Name);
-                    }
-                }
-            }
-
-            // Extract ID-like field values
-            foreach (var field in sampled.IdLikeFields)
-            {
-                var values = docs
-                    .Where(d => d.Contains(field))
-                    .Select(d => Util.NormalizeId(d.GetValue(field)))
-                    .Where(v => v is not null)
-                    .Select(v => v!)
-                    .ToHashSet();
-
-                sampled.IdLikeFieldValues[field] = values;
-            }
-
-            result[name] = sampled;
+            result[name] = Sample(name, docs);
         }
 
         return result;
     }
+
+    /// <summary>
+    /// Works out what the analysis needs to know about one collection from its sampled documents:
+    /// the primary key, the ID-like fields with their values, and the alternate keys. Reads no database.
+    /// </summary>
+    public static SampledCollection Sample(string name, List<BsonDocument> docs)
+    {
+        var fkPattern = MyRegex();
+
+        var sampled = new SampledCollection
+        {
+            Name = name,
+            Documents = docs
+        };
+
+        if (docs.Count == 0)
+        {
+            return sampled;
+        }
+
+        // Detect PK field from first doc
+        sampled.PrimaryKeyField = Util.DetectPrimaryKeyField(docs[0]);
+
+        // Extract PK values
+        if (sampled.PrimaryKeyField != null)
+        {
+            sampled.PrimaryKeyValues = ValuesOf(docs, sampled.PrimaryKeyField);
+        }
+
+        // Discover ID-like fields
+        foreach (var doc in docs)
+        {
+            foreach (var element in doc.Elements)
+            {
+                if (fkPattern.IsMatch(element.Name))
+                {
+                    sampled.IdLikeFields.Add(element.Name);
+                }
+            }
+        }
+
+        // Extract ID-like field values
+        foreach (var field in sampled.IdLikeFields)
+        {
+            sampled.IdLikeFieldValues[field] = ValuesOf(docs, field);
+        }
+
+        // Alternate keys: a field named after the collection (teacherId in Teachers), or plain "id",
+        // that holds a different value in every sampled document. Other collections may point at it
+        // instead of at _id.
+        var candidates = sampled.IdLikeFields
+            .Where(field => IsNamedAfterCollection(field, name))
+            .Concat(docs.SelectMany(d => d.Names).Where(IsPlainId).Distinct());
+
+        foreach (var field in candidates)
+        {
+            if (field != sampled.PrimaryKeyField && HoldsADifferentValueInEveryDocument(docs, field))
+            {
+                sampled.AlternateKeys[field] = ValuesOf(docs, field);
+            }
+        }
+
+        return sampled;
+    }
+
+    private static HashSet<string> ValuesOf(List<BsonDocument> docs, string field) =>
+        docs
+            .Where(d => d.Contains(field))
+            .Select(d => Util.NormalizeId(d.GetValue(field)))
+            .Where(v => v is not null)
+            .Select(v => v!)
+            .ToHashSet();
+
+    /// <summary>
+    /// True when every document has the field with a single value (no null, array or sub-document)
+    /// and no two documents share a value.
+    /// </summary>
+    public static bool HoldsADifferentValueInEveryDocument(IReadOnlyCollection<BsonDocument> docs, string field)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var doc in docs)
+        {
+            if (!doc.TryGetValue(field, out var value) || value.IsBsonNull || value.IsBsonDocument || value.IsBsonArray)
+            {
+                return false;
+            }
+
+            var normalized = Util.NormalizeId(value);
+            if (normalized is null || !seen.Add(normalized))
+            {
+                return false;
+            }
+        }
+
+        return docs.Count > 0;
+    }
+
+    private static bool IsPlainId(string field) => string.Equals(field, "id", StringComparison.OrdinalIgnoreCase);
+
+    // Letters and digits only, lower case: "chair_Teacher-Id" → "chairteacherid".
+    private static string Fold(string name) =>
+        new(name.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+
+    // The names one document of a collection may go by: "Teachers" → teachers, teacher; "Categories" → category.
+    private static IEnumerable<string> EntityNames(string collection)
+    {
+        var folded = Fold(collection);
+        if (folded.Length == 0)
+        {
+            yield break;
+        }
+
+        yield return folded;
+
+        if (folded.Length > 3 && folded.EndsWith("ies", StringComparison.Ordinal))
+        {
+            yield return folded[..^3] + "y";
+        }
+
+        if (folded.Length > 2 && folded.EndsWith("es", StringComparison.Ordinal))
+        {
+            yield return folded[..^2];
+        }
+
+        if (folded.Length > 1 && folded.EndsWith('s'))
+        {
+            yield return folded[..^1];
+        }
+    }
+
+    /// <summary>True for teacherId, teacher_id or TeachersID in a collection called Teachers.</summary>
+    public static bool IsNamedAfterCollection(string field, string collection)
+    {
+        var match = MyRegex().Match(field);
+        if (!match.Success)
+        {
+            return false;
+        }
+
+        var stem = Fold(match.Groups[1].Value);
+        return stem.Length > 0 && EntityNames(collection).Contains(stem);
+    }
+
+    /// <summary>
+    /// True when the name of a field says it points at the given key of the given collection: the name
+    /// ends, at the start of a word, with the key's name (chairTeacherId, advisor_teacher_id and teacherId
+    /// for the key teacherId), or with the collection's name and "id" when the key is plain "id" (userId
+    /// for users.id). borderId does not point at orderId: "order" does not start a word there.
+    /// </summary>
+    public static bool NameRefersToKey(string field, string keyField, string keyCollection)
+    {
+        var wanted = IsPlainId(keyField)
+            ? EntityNames(keyCollection).Select(entity => entity + "id").ToHashSet(StringComparer.Ordinal)
+            : new HashSet<string>(StringComparer.Ordinal) { Fold(keyField) };
+
+        for (var i = 0; i < field.Length; i++)
+        {
+            if ((i == 0 || StartsAWord(field, i)) && wanted.Contains(Fold(field[i..])))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool StartsAWord(string name, int index) =>
+        !char.IsLetterOrDigit(name[index - 1])
+        || (char.IsUpper(name[index]) && !char.IsUpper(name[index - 1]));
 
     /// <summary>
     /// Gets field relationships for a specific collection in the specified database.
@@ -204,7 +321,8 @@ public partial class SchemaAnalyzer
     }
 
     /// <summary>
-    /// Gets all relationships by comparing ID-like fields to actual _id values across collections in the specified database.
+    /// Gets all relationships by comparing ID-like fields to the _id values, and to the alternate keys, of the
+    /// other collections in the specified database.
     /// </summary>
     /// <param name="databaseName"></param>
     /// <param name="cancellationToken">Stops the MongoDB calls when the caller gives up</param>
@@ -212,9 +330,25 @@ public partial class SchemaAnalyzer
     public async Task<List<Relationship>> GetRelationshipsAsync(string databaseName, CancellationToken cancellationToken = default)
     {
         var samples = await SampleCollectionsAsync(databaseName, cancellationToken);
+        return InferRelationships(samples.Values);
+    }
+
+    /// <summary>
+    /// Infers the relationships between sampled collections. Reads no database.
+    /// <list type="bullet">
+    /// <item>An ID-like field points at another collection when its values are found among that collection's
+    /// primary key values (<see cref="Relationship.ToField"/> stays null).</item>
+    /// <item>It points at an alternate key of another collection (<see cref="Relationship.ToField"/> is the
+    /// key) when its values are found among the key's values and its name says so, see
+    /// <see cref="NameRefersToKey"/>. Values alone are not enough here: small numbers match by accident.</item>
+    /// </list>
+    /// Per pair of field and collection the better match wins, the primary key on a tie.
+    /// </summary>
+    public static List<Relationship> InferRelationships(IReadOnlyCollection<SampledCollection> samples)
+    {
         var relationships = new List<Relationship>();
 
-        foreach (var source in samples.Values)
+        foreach (var source in samples)
         {
             foreach (var fkField in source.IdLikeFields)
             {
@@ -227,7 +361,7 @@ public partial class SchemaAnalyzer
                 if (fkValues.Count == 0)
                     continue;
 
-                foreach (var target in samples.Values)
+                foreach (var target in samples)
                 {
                     if (source.Name == target.Name)
                         continue;
@@ -235,13 +369,22 @@ public partial class SchemaAnalyzer
                     if (target.Name.StartsWith("embedded_"))
                         continue;
 
-                    var targetIds = target.PrimaryKeyValues;
+                    string? toField = null;
+                    var confidence = Confidence(fkValues, target.PrimaryKeyValues);
 
-                    var matches = fkValues.Intersect(targetIds).Count();
-                    if (matches == 0)
-                        continue;
+                    foreach (var key in target.AlternateKeys)
+                    {
+                        if (!NameRefersToKey(fkField, key.Key, target.Name))
+                            continue;
 
-                    var confidence = (double)matches / fkValues.Count;
+                        var keyConfidence = Confidence(fkValues, key.Value);
+                        if (keyConfidence > confidence)
+                        {
+                            confidence = keyConfidence;
+                            toField = key.Key;
+                        }
+                    }
+
                     if (confidence < 0.01)
                         continue;
 
@@ -250,25 +393,37 @@ public partial class SchemaAnalyzer
                         FromCollection = source.Name,
                         ToCollection = target.Name,
                         FieldName = fkField,
-                        Confidence = confidence
+                        Confidence = confidence,
+                        ToField = toField
                     });
                 }
             }
         }
 
         return relationships;
-
     }
-   
+
+    // The share of the field's values found among the key's values.
+    private static double Confidence(HashSet<string> fkValues, HashSet<string> keyValues)
+    {
+        var matches = fkValues.Intersect(keyValues).Count();
+        return (double)matches / fkValues.Count;
+    }
+
     public async Task<List<CollectionSchema>> AnalyzeCollectionsAsync(string databaseName, CancellationToken cancellationToken = default)
     {
         var samples = await SampleCollectionsAsync(databaseName, cancellationToken);
+        return BuildSchemas(samples.Values);
+    }
+
+    /// <summary>Builds the schema of every sampled collection. Reads no database.</summary>
+    public static List<CollectionSchema> BuildSchemas(IReadOnlyCollection<SampledCollection> samples)
+    {
         var result = new List<CollectionSchema>();
 
-        foreach (var kvp in samples)
+        foreach (var sample in samples)
         {
-            var name = kvp.Key;
-            var sample = kvp.Value;
+            var name = sample.Name;
             var docs = sample.Documents;
 
             if (docs.Count == 0)
@@ -276,7 +431,8 @@ public partial class SchemaAnalyzer
                 result.Add(new CollectionSchema
                 {
                     Name = name,
-                    PrimaryKey = "_id"
+                    PrimaryKey = "_id",
+                    IsEmbedded = name.StartsWith("embedded_")
                 });
                 continue;
             }
@@ -308,7 +464,16 @@ public partial class SchemaAnalyzer
                     var normalized = Util.NormalizeId(el.Value);
                     if (normalized != null && schema.SampleValues[field].Count < 20)
                         schema.SampleValues[field].Add(normalized);
+
+                    if (el.Value.IsString)
+                        schema.MaxStringLength[field] = Math.Max(schema.MaxStringLength.GetValueOrDefault(field), el.Value.AsString.Length);
                 }
+            }
+
+            foreach (var field in schema.Fields.Keys)
+            {
+                if (HoldsADifferentValueInEveryDocument(docs, field))
+                    schema.UniqueFields.Add(field);
             }
 
             schema.Nullability[schema.PrimaryKey] = false;
@@ -320,7 +485,7 @@ public partial class SchemaAnalyzer
         return result;
     }
 
-    
+
     [GeneratedRegex(@"(.+?)(_id|Id)$", RegexOptions.IgnoreCase, "en-US")]
     private static partial Regex MyRegex();
 
@@ -334,4 +499,10 @@ public class SampledCollection
     public Dictionary<string, HashSet<string>> IdLikeFieldValues { get; set; } = new();
     public string? PrimaryKeyField { get; set; }
     public HashSet<string> PrimaryKeyValues { get; set; } = new();
+
+    /// <summary>
+    /// Fields besides the primary key that identify a document, with their values: a field named after the
+    /// collection (teacherId in Teachers) or plain "id" that differs in every sampled document.
+    /// </summary>
+    public Dictionary<string, HashSet<string>> AlternateKeys { get; set; } = new();
 }

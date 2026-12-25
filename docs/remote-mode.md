@@ -74,7 +74,7 @@ export NO2SQL_PUBLIC_URL='https://no2sql.example.com'
 [No2SQL]     <24 random letters and digits>
 ```
 
-Put it in a password manager. Only its SHA-256 hash is kept, in `owner-password.json` in the data directory, so after a restart nobody can show it to you again. If you want a password you choose and control, set `NO2SQL_OWNER_PASSWORD` instead. To get a new password, delete that file and restart, or set `NO2SQL_OWNER_PASSWORD`. If you'd rather set your own, run this line on its own before you start No2SQL:
+Put it in a password manager. Only its SHA-256 hash is kept, in `owner-password.json` in the data directory, so it can't be shown again after a restart. To get a new generated one, delete that file and restart. For a password you choose, set `NO2SQL_OWNER_PASSWORD` instead: run this line on its own before you start No2SQL.
 
 ```sh
 printf 'Owner password (12+ characters): '; stty -echo; IFS= read -r NO2SQL_OWNER_PASSWORD; stty echo; echo; export NO2SQL_OWNER_PASSWORD
@@ -219,7 +219,8 @@ ChatGPT needs the built-in sign-in or an external identity provider.
 
 1. Open ChatGPT on the web and add a custom MCP server (connector). Menu names change, so follow ChatGPT's help for "custom MCP connectors" or developer mode if you don't see it.
 2. Enter `https://no2sql.example.com/mcp` as the URL and choose **OAuth** as the authentication.
-3. ChatGPT opens No2SQL's sign-in page (built-in sign-in) or your identity provider's. With the built-in sign-in, check that the page shows the address `chatgpt.com`, then type your owner password and approve.
+3. **With the built-in sign-in, change the registration method before you connect:** open **Advanced OAuth settings** and set **Registration method** to **DCR**. ChatGPT's default is CIMD (a client metadata document), and No2SQL 1.2.0 refuses ChatGPT's document because it declares a way of authenticating to the token endpoint that No2SQL doesn't support yet. With an external identity provider, your identity provider handles registration instead, so follow its rules.
+4. Connect. ChatGPT opens No2SQL's sign-in page (built-in sign-in) or your identity provider's. With the built-in sign-in, the approval page shows **Unverified client: ChatGPT** and the redirect address `chatgpt.com`. That is expected for a client that registers through DCR: No2SQL can't verify the name a client registers, so it shows the redirect address for you to check, and it asks you to approve every time ChatGPT signs in. Check that the address is `chatgpt.com`, then type your owner password and approve.
 
 Plans: custom MCP servers are available on the web only. On Business, Enterprise and Edu, an admin or owner adds them. Pro can use them because No2SQL's tools are all read-only. Free and Go can't add them. Check OpenAI's current help for other plans.
 
@@ -228,8 +229,9 @@ Plans: custom MCP servers are available on the web only. On Business, Enterprise
 claude.ai needs the built-in sign-in or an external identity provider.
 
 1. Go to **Settings → Connectors → Add custom connector**. On Team and Enterprise plans, an Owner adds it for the organization.
-2. Enter a name and `https://no2sql.example.com/mcp` as the URL.
-3. Click **Connect**. claude.ai opens No2SQL's sign-in page or your identity provider's. With the built-in sign-in, check that the page shows the address `claude.ai`, then type your owner password and approve.
+2. Fill in **Name** (for example `No2SQL`) and the URL, `https://no2sql.example.com/mcp`.
+3. claude.ai checks the server and shows **OAuth Detected**. Leave **OAuth client** set to **CIMD**. claude.ai's client metadata document works with the built-in sign-in, so No2SQL can show claude.ai as a verified client.
+4. Add the connector and click **Connect**. claude.ai opens No2SQL's sign-in page or your identity provider's. With the built-in sign-in, check that the page names the verified client `claude.ai`, then type your owner password and approve. No2SQL remembers this approval for 30 days, but it still asks for your password each time.
 
 Plans: Free (one custom connector), Pro, Max, Team and Enterprise.
 
@@ -292,4 +294,5 @@ With the built-in sign-in or an identity provider, leave out `headers`, and Clau
 | 403 `insufficient_scope` | The token lacks `NO2SQL_OAUTH_SCOPE` (default `mcp:tools`). |
 | 403 on a request from a browser page | The page's `Origin` isn't allowed. Add it to `NO2SQL_HTTP_ALLOWED_ORIGINS`. |
 | 429 | A rate limit was hit. The response's `Retry-After` says when to try again. Raise `NO2SQL_HTTP_RATE_LIMIT_PER_MINUTE` for a legitimate busy client. |
+| ChatGPT can't connect, and the server log has a line that starts `Client metadata document from chatgpt.com refused: token_endpoint_auth_method` | ChatGPT is using its default CIMD registration, which No2SQL 1.2.0 doesn't accept for ChatGPT. In ChatGPT, open **Advanced OAuth settings**, set **Registration method** to **DCR**, and connect again (section 5). |
 | A tool answers "No MongoDB connection string is set" or "…is not a valid MongoDB connection string" | Set or correct `NO2SQL_MONGO`, or the file `NO2SQL_MONGO_FILE` points to, in the server's environment (not in the client), then restart the server. |

@@ -583,9 +583,47 @@ public sealed class MetadataDocumentClientTests
         Assert.Equal(accepted ? HttpStatusCode.OK : HttpStatusCode.BadRequest, response.StatusCode);
         if (!accepted)
         {
-            Assert.Contains(server.Logs.Lines, line => line.Contains("refused: token_endpoint_auth_method is not none."));
+            Assert.Contains(server.Logs.Lines, line => line.Contains($"refused: token_endpoint_auth_method is not none (the document declares {authMethod})."));
         }
     }
+
+    // The refusal line names the method the document declares, so the owner can see what a client asks for.
+    // The value comes from a document any host can serve, so it is printed cut to 64 characters and without
+    // anything that could start a new log line, close the bracket or pass for a different message.
+    [Theory]
+    [InlineData("\"private_key_jwt\"", "private_key_jwt")]
+    [InlineData("\"self_signed_tls_client_auth\"", "self_signed_tls_client_auth")]
+    [InlineData("\"urn:example.com/method\"", "urn?example?com?method")]
+    [InlineData("\"\"", "an empty string")]
+    [InlineData("null", "null, not a string")]
+    [InlineData("7", "a number, not a string")]
+    [InlineData("true", "a boolean, not a string")]
+    [InlineData("[\"none\"]", "an array, not a string")]
+    [InlineData("{\"none\":1}", "an object, not a string")]
+    [InlineData("\"none\\r\\nwarn: forged line \\u001b[31m(x) \\\"q\\\" {y} caf\\u00e9 \\u2028\"", "none??warn??forged?line???31m?x???q???y??caf???")]
+    [InlineData("\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    [InlineData("\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab) forged\"", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa... (73 characters)")]
+    public async Task A_refused_auth_method_is_named_in_the_log_line_cut_and_cleaned(string declaredJson, string logged)
+    {
+        var document = $$"""{"client_id":"{{ClientId}}","redirect_uris":["{{Redirect}}"],"token_endpoint_auth_method":{{declaredJson}}}""";
+        using var server = ServerWith(new StubHandler(_ => Json(document)));
+
+        using var response = await AuthorizeAsync(server);
+        var body = await response.Content.ReadAsStringAsync(Cancel);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.DoesNotContain("declares", body);
+        var line = Assert.Single(server.Logs.Lines, l => l.Contains("token_endpoint_auth_method"));
+        Assert.Equal(
+            $"Warning {typeof(MetadataDocumentClients).FullName}: Client metadata document from client.example.com refused: token_endpoint_auth_method is not none (the document declares {logged}). ",
+            Visible(line));
+    }
+
+    // The line with everything outside printable ASCII written as \uXXXX. The comparison above is made on
+    // this form because the runner drops a failed case whose message holds an escape character, and the run
+    // then passes with one case fewer.
+    private static string Visible(string text) =>
+        string.Concat(text.Select(c => c is >= ' ' and <= '~' ? c.ToString() : $"\\u{(int)c:x4}"));
 
     [Fact]
     public async Task The_fetch_asks_for_JSON_with_a_plain_GET_and_sends_nothing_of_the_owner()

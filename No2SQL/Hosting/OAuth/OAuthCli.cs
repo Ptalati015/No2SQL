@@ -37,6 +37,20 @@ internal static class OAuthCli
         }
 
         var directory = new OAuthDataDirectory(path!);
+
+        // The same permission check as the server's start-up (R25): the commands read and rewrite the same files.
+        var (warnings, refusal) = directory.CheckPermissions();
+        foreach (var warning in warnings)
+        {
+            error.WriteLine($"[No2SQL] WARNING: {warning}");
+        }
+
+        if (refusal is not null)
+        {
+            error.WriteLine($"[No2SQL] {refusal}");
+            return 1;
+        }
+
         try
         {
             return (args[0], args.Length) switch

@@ -330,9 +330,9 @@ public sealed class ClientAssertionTests
         Assert.Equal(HttpStatusCode.BadRequest, status);
         Assert.Equal(InvalidGrant, body);
 
-        // Presenting a code uses it up, as for every client (R19), so the stolen code cannot be tried again.
-        var (second, _) = await TokenAsync(server, CodeFields(flow, Sign(Claims(server))));
-        Assert.Equal(HttpStatusCode.BadRequest, second);
+        // Presenting a code uses it up, as for every client (R19), so the stolen code cannot be tried again:
+        // not even the client itself gets tokens for it now.
+        Assert.Equal((HttpStatusCode.BadRequest, InvalidGrant), await TokenAsync(server, CodeFields(flow, Sign(Claims(server)))));
     }
 
     [Fact]
@@ -447,7 +447,7 @@ public sealed class ClientAssertionTests
         var (again, againBody) = await TokenAsync(server, CodeFields(flow, withUsedCode));
         Assert.Equal((HttpStatusCode.BadRequest, InvalidGrant), (again, againBody));
         Assert.Equal(HttpStatusCode.Unauthorized, await server.McpStatusAsync((string)first["access_token"]!));
-        Assert.Equal(HttpStatusCode.BadRequest, (await TokenAsync(server, RefreshFields((string)first["refresh_token"]!, Sign(Claims(server))))).Status);
+        Assert.Equal((HttpStatusCode.BadRequest, InvalidGrant), await TokenAsync(server, RefreshFields((string)first["refresh_token"]!, Sign(Claims(server)))));
 
         // A refresh token a second time (R20).
         var old = (string)(await SignInAsync(server))["refresh_token"]!;
@@ -457,7 +457,7 @@ public sealed class ClientAssertionTests
         var (reused, reusedBody) = await TokenAsync(server, RefreshFields(old, withUsedToken));
         Assert.Equal((HttpStatusCode.BadRequest, InvalidGrant), (reused, reusedBody));
         Assert.Equal(HttpStatusCode.Unauthorized, await server.McpStatusAsync((string)rotated["access_token"]!));
-        Assert.Equal(HttpStatusCode.BadRequest, (await TokenAsync(server, RefreshFields((string)rotated["refresh_token"]!, Sign(Claims(server))))).Status);
+        Assert.Equal((HttpStatusCode.BadRequest, InvalidGrant), await TokenAsync(server, RefreshFields((string)rotated["refresh_token"]!, Sign(Claims(server)))));
 
         // A used code or token is not a live one: the assertions sent with them were not looked at, so
         // they are still good for a new code and its refresh token.
@@ -604,7 +604,7 @@ public sealed class ClientAssertionTests
         var othersIssuer = await server.AuthorizeFullyAsync(clientId);
         var (othersStatus, othersBody) = await TokenAsync(server, CodeFields(othersIssuer, Assertion(other)));
         Assert.Equal((HttpStatusCode.BadRequest, InvalidGrant), (othersStatus, othersBody));
-        Assert.Equal(HttpStatusCode.BadRequest, (await TokenAsync(server, CodeFields(othersIssuer, Assertion(), clientId))).Status);
+        Assert.Equal((HttpStatusCode.BadRequest, InvalidGrant), await TokenAsync(server, CodeFields(othersIssuer, Assertion(), clientId)));
 
         var noIssuer = await server.AuthorizeFullyAsync(clientId);
         foreach (var unreadable in new[] { "not-a-jwt", Sign(Claims(server, c => c.Remove("iss"), clientId)), Sign(Claims(server, c => c["iss"] = new JsonArray(clientId), clientId)), "" })
@@ -999,7 +999,7 @@ public sealed class ClientAssertionTests
 
         // The refresh token was not touched by the replay, and a new assertion with the same jti is a replay too.
         var jti = (string)BuiltinAuthServer.Decode(assertion).Payload["jti"]!;
-        Assert.Equal(HttpStatusCode.BadRequest, (await TokenAsync(server, RefreshFields(rotated, Sign(Claims(server, c => c["jti"] = jti))))).Status);
+        Assert.Equal((HttpStatusCode.BadRequest, Failed), await TokenAsync(server, RefreshFields(rotated, Sign(Claims(server, c => c["jti"] = jti)))));
         Assert.Equal(HttpStatusCode.OK, (await TokenAsync(server, RefreshFields(rotated, Sign(Claims(server))))).Status);
     }
 
@@ -1133,16 +1133,20 @@ public sealed class ClientAssertionTests
         Assert.Contains("refused: the key set cannot be fetched or is not a JWK Set (client client.example.com).", Refusal(server));
         Assert.Equal(1, hosts.Fetches(JwksUri));
         Assert.Equal(0, hosts.Fetches("https://keys.example.net/elsewhere.json"));
-
-        // Repaired at once, but the failure is kept for 5 minutes: no second fetch, no tokens.
-        broken = false;
-        server.Clock.Advance(TimeSpan.FromMinutes(4));
-        Assert.Equal(HttpStatusCode.BadRequest, (await TokenAsync(server, CodeFields(flow, Sign(Claims(server))))).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await TokenAsync(server, CodeFields(flow, Sign(Claims(server))))).Status);   // at once: still no second fetch
         Assert.Equal(1, hosts.Fetches(JwksUri));
 
-        server.Clock.Advance(TimeSpan.FromMinutes(1));
-        var newFlow = await AuthorizeAsync(server);   // the first code is past its 60 seconds
-        Assert.Equal(HttpStatusCode.OK, (await TokenAsync(server, CodeFields(newFlow, Sign(Claims(server))))).Status);
+        // Repaired at once, but the failure is kept for 5 minutes: no second fetch, no tokens. (Each attempt
+        // has a new code: the one before is past its 60 seconds, and an assertion is only looked at for a live one.)
+        broken = false;
+        server.Clock.Advance(TimeSpan.FromSeconds(299));
+        var secondFlow = await AuthorizeAsync(server);
+        Assert.Equal((HttpStatusCode.BadRequest, Failed), await TokenAsync(server, CodeFields(secondFlow, Sign(Claims(server)))));
+        Assert.Equal(1, hosts.Fetches(JwksUri));
+        Assert.Equal(3, server.Logs.Lines.Count(line => line.Contains("refused: the key set cannot be fetched or is not a JWK Set (client client.example.com).")));
+
+        server.Clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(HttpStatusCode.OK, (await TokenAsync(server, CodeFields(secondFlow, Sign(Claims(server))))).Status);
         Assert.Equal(2, hosts.Fetches(JwksUri));
     }
 
@@ -1172,6 +1176,10 @@ public sealed class ClientAssertionTests
             if (status == HttpStatusCode.OK)
             {
                 refreshToken = (string)JsonNode.Parse(body)!["refresh_token"]!;
+            }
+            else
+            {
+                Assert.Equal(Failed, body);
             }
 
             return status;
@@ -1209,6 +1217,10 @@ public sealed class ClientAssertionTests
             if (status == HttpStatusCode.OK)
             {
                 refreshToken = (string)JsonNode.Parse(body)!["refresh_token"]!;
+            }
+            else
+            {
+                Assert.Equal(Failed, body);
             }
 
             return status;
@@ -1259,7 +1271,7 @@ public sealed class ClientAssertionTests
 
         // Not a failure of the key set: the next request after the minute fetches it. (The code has 60 s.)
         server.Clock.Advance(TimeSpan.FromSeconds(59));
-        Assert.Equal(HttpStatusCode.BadRequest, (await TokenAsync(server, CodeFields(flow, Sign(Claims(server))))).Status);
+        Assert.Equal((HttpStatusCode.BadRequest, Failed), await TokenAsync(server, CodeFields(flow, Sign(Claims(server)))));
         server.Clock.Advance(TimeSpan.FromSeconds(1));
         Assert.Equal(HttpStatusCode.OK, (await TokenAsync(server, CodeFields(flow, Sign(Claims(server))))).Status);
         Assert.Equal(1, hosts.Fetches(JwksUri));

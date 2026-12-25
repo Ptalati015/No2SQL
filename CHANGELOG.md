@@ -12,7 +12,7 @@ Remote mode: host No2SQL yourself and use it from ChatGPT, claude.ai and the Ope
 - Built-in sign-in (`NO2SQL_OAUTH_BUILTIN=true`): a small OAuth server for a single owner, so ChatGPT and claude.ai can connect without an identity provider. New settings `NO2SQL_OWNER_PASSWORD`, `NO2SQL_DATA_DIR` and `NO2SQL_OAUTH_ACCESS_TOKEN_MINUTES`; new commands `No2SQL oauth list`, `revoke`, `revoke-all` and `rotate-keys` (#70).
 - HTTP hardening: Host and Origin checks, trusted proxies, rate and concurrency limits, body size and request timeouts, security headers and optional HSTS, all set with `NO2SQL_HTTP_*` variables. A missing or wrong `Content-Type` gets 415 (#64).
 - `NO2SQL_MONGO_FILE` reads the connection string from a file, such as a Docker or Kubernetes secret. It wins over `NO2SQL_MONGO`, and a read times out after 5 s (exit 2), so process substitution works but a pipe with no writer is refused. Secrets are masked in every log line, and each tool call writes one audit line (#63).
-- Container image `ghcr.io/ptalati015/no2sql` for linux-x64 and linux-arm64: non-root, read-only root filesystem, attested. Unlike the zips and dnx packages it is framework-dependent, on the chiseled `aspnet` base, with the runtime gated at 10.0.15 or later. A Compose example with Caddy for TLS is in `deploy/compose/` (#67). `server.json` lists the image as an OCI package (#68).
+- Container image `ghcr.io/ptalati015/no2sql` for linux-x64 and linux-arm64: non-root, read-only root filesystem, attested. Unlike the zips and dnx packages it is framework-dependent, on the chiseled `aspnet` base, with the runtime gated at 10.0.16 or later. A Compose example with Caddy for TLS is in `deploy/compose/` (#67). `server.json` lists the image as an OCI package (#68).
 - Remote-mode guide (`docs/remote-mode.md`) with setup for ChatGPT, claude.ai, the Responses API and Claude Code over HTTP. Both READMEs now point to it instead of listing these clients as not supported (#71).
 - CI gates: the bundled .NET runtime must be at a patch level with no known advisory, and only CI-built packages are published (#60). The smoke test covers `server/discover` (#56).
 
@@ -25,8 +25,12 @@ Remote mode: host No2SQL yourself and use it from ChatGPT, claude.ai and the Ope
 ### Fixed
 - A connection string whose `compressors=` list starts with `zlib` made every MongoDB tool fail in 1.0.1 to 1.1.2. Fixed by the driver update (#65).
 
+### Known issues
+- ChatGPT's default client registration (a client metadata document) is refused, because it does not declare a public client. Choose "Advanced OAuth settings → Registration method = DCR" in ChatGPT before connecting; see the remote-mode guide.
+
 ### Security
 - MongoDB.Driver and MongoDB.Bson updated 3.8.0 to 3.14.1, which includes the driver's fixes for CVE-2026-81527 to 81530, 88025, 88026, 114643 to 114654, 126839, 126982 and 129936 to 129938. These are not yet listed in the NuGet audit feed (#65).
+- Self-contained builds bundle .NET 10.0.16, fixing CVE-2026-128145 and 13 further December 2026 .NET and ASP.NET Core advisories present in 10.0.15 (and so in 1.1.2). `Microsoft.Bcl.Cryptography` is pinned to 10.0.16 (GHSA-jhxf-6qff-p2jg).
 - SharpCompress pinned to 0.48.1, which fixes GHSA-6c8g-7p36-r338 (#61).
 - Secrets pasted by a client into a database, collection or tool name are now masked in the audit line and the error log even when the value is cut or escaped (#73).
 - Before you turn on built-in sign-in, read the "Security note" in its section of the remote-mode guide: anyone who can read the data directory can mint tokens, the owner password is the only credential, `No2SQL oauth revoke-all` signs everyone out, and `NO2SQL_PUBLIC_URL` must be the exact public origin. Set `NO2SQL_OWNER_PASSWORD` if you want a password you control; a generated one is shown once and only its hash is kept.

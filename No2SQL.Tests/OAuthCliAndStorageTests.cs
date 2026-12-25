@@ -415,7 +415,7 @@ public sealed class OAuthCliAndStorageTests : IDisposable
 
         var refusal = Prepare(setup);
 
-        Assert.Equal($"The signing key file {keyFile} is readable by every user on this machine. Run: chmod 600 '{keyFile}', then run 'No2SQL oauth revoke-all' because the key may have been copied.", refusal);
+        Assert.Equal($"The signing key file {keyFile} can be read or changed by every user on this machine. Run: chmod 600 '{keyFile}', then run 'No2SQL oauth revoke-all' because the key may have been copied or replaced.", refusal);
     }
 
     [Fact]

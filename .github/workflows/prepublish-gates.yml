@@ -218,3 +218,33 @@ jobs:
             -p:ContainerArchiveOutputPath="$RUNNER_TEMP/no2sql-image.tar"
           python3 -I .github/scripts/container_image_gate.py "$RUNNER_TEMP/no2sql-image.tar" \
             --version "$version" --min-runtime 10.0.16 --require-revision
+
+  # 1.2.1 R1-3: the data-directory check on Windows reads and changes real ACLs, so its tests run on a
+  # Windows runner. FailSkips turns a skipped test into a failure, and the trx count fails a filter that
+  # matched nothing, so a green job means every one of them ran on Windows. The Unix test of the class
+  # is left out here; the Linux job runs it.
+  windows-data-directory-acl:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Windows ACL tests
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet test No2SQL.Tests/No2SQL.Tests.csproj -c Release \
+            --filter "FullyQualifiedName~No2SQL.Tests.WindowsDataDirectoryAclTests&FullyQualifiedName!~.Unix_" \
+            --logger "trx;LogFileName=acl.trx" --results-directory "$RUNNER_TEMP/acl" -- xUnit.FailSkips=true
+          counters="$(grep -o '<Counters [^>]*>' "$RUNNER_TEMP/acl/acl.trx")"
+          echo "$counters"
+          [[ "$counters" =~ executed=\"([0-9]+)\" ]] && test "${BASH_REMATCH[1]}" -gt 0

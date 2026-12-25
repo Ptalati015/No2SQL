@@ -84,21 +84,35 @@ internal sealed class OAuthDataDirectory
     }
 
     /// <summary>
-    /// Problems with the permissions of the directory and the key file: warnings to log, and a refusal
-    /// when the private key is readable by every local user. Windows ACLs are not inspected.
+    /// Problems with the permissions of the directory and its files: warnings to log, and a refusal when
+    /// every local user can read or replace what it protects. On Unix the refusal is for a signing key file
+    /// that others can read or write, or a directory that others can write; on Windows it is for a directory
+    /// or file that Everyone, Users, Authenticated Users or INTERACTIVE can read or change (see <see cref="WindowsDataDirectoryAcl"/>).
     /// </summary>
     public (List<string> Warnings, string? Refusal) CheckPermissions()
     {
         var warnings = new List<string>();
-        if (OperatingSystem.IsWindows() || !Directory.Exists(Path))
+        if (!Directory.Exists(Path))
         {
             return (warnings, null);
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            return (warnings, CheckWindowsAcls(warnings));
         }
 
         const UnixFileMode groupOrOther = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
             | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
 
-        if ((System.IO.File.GetUnixFileMode(Path) & groupOrOther) != 0)
+        var directoryMode = System.IO.File.GetUnixFileMode(Path);
+        if ((directoryMode & UnixFileMode.OtherWrite) != 0)
+        {
+            // Anyone could replace the files in it, the signing key included.
+            return (warnings, $"The data directory {Path} can be changed by every user on this machine. Run: chmod 700 '{Path}', then run 'No2SQL oauth revoke-all' because the key may have been replaced.");
+        }
+
+        if ((directoryMode & groupOrOther) != 0)
         {
             warnings.Add($"The data directory {Path} can be accessed by other users. Run: chmod 700 '{Path}'");
         }
@@ -112,9 +126,9 @@ internal sealed class OAuthDataDirectory
             }
 
             var mode = System.IO.File.GetUnixFileMode(file);
-            if (name == KeysFile && (mode & UnixFileMode.OtherRead) != 0)
+            if (name == KeysFile && (mode & (UnixFileMode.OtherRead | UnixFileMode.OtherWrite)) != 0)
             {
-                return (warnings, $"The signing key file {file} is readable by every user on this machine. Run: chmod 600 '{file}', then run 'No2SQL oauth revoke-all' because the key may have been copied.");
+                return (warnings, $"The signing key file {file} can be read or changed by every user on this machine. Run: chmod 600 '{file}', then run 'No2SQL oauth revoke-all' because the key may have been copied or replaced.");
             }
 
             if ((mode & groupOrOther) != 0)
@@ -124,6 +138,48 @@ internal sealed class OAuthDataDirectory
         }
 
         return (warnings, null);
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private string? CheckWindowsAcls(List<string> warnings)
+    {
+        var user = WindowsDataDirectoryAcl.CurrentUser();
+        var objects = new List<(string Label, string Path, bool IsDirectory, string Suffix)>
+        {
+            ($"The data directory {Path}", Path, true, ""),
+        };
+        foreach (var name in new[] { KeysFile, ClientsFile, GrantsFile, OwnerPasswordFile, LockFile })
+        {
+            var file = File(name);
+            if (System.IO.File.Exists(file))
+            {
+                objects.Add(name == KeysFile
+                    ? ($"The signing key file {file}", file, false, ", then run 'No2SQL oauth revoke-all' because the key may have been copied or replaced.")
+                    : (file, file, false, ""));
+            }
+        }
+
+        foreach (var (label, path, isDirectory, suffix) in objects)
+        {
+            string? owner;
+            List<WindowsDataDirectoryAcl.Entry> entries;
+            try
+            {
+                (owner, entries) = WindowsDataDirectoryAcl.Read(path, isDirectory);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                warnings.Add($"Cannot read the permissions of {path} ({ex.GetType().Name}), so they were not checked.");
+                continue;
+            }
+
+            if (WindowsDataDirectoryAcl.Evaluate(label, path, isDirectory, owner, entries, user, WindowsDataDirectoryAcl.AccountName, warnings, suffix) is { } refusal)
+            {
+                return refusal;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>Last write time and length of a file, or null when it does not exist. Used to notice changes made by another process.</summary>

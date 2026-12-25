@@ -85,9 +85,9 @@ internal sealed class OAuthDataDirectory
 
     /// <summary>
     /// Problems with the permissions of the directory and its files: warnings to log, and a refusal when
-    /// every local user can read what it protects. On Unix the refusal is for a signing key file that
-    /// others can read; on Windows it is for a directory or file that Everyone, Users or Authenticated Users
-    /// can read (see <see cref="WindowsDataDirectoryAcl"/>).
+    /// every local user can read or replace what it protects. On Unix the refusal is for a signing key file
+    /// that others can read or write, or a directory that others can write; on Windows it is for a directory
+    /// or file that Everyone, Users or Authenticated Users can read or change (see <see cref="WindowsDataDirectoryAcl"/>).
     /// </summary>
     public (List<string> Warnings, string? Refusal) CheckPermissions()
     {
@@ -105,7 +105,14 @@ internal sealed class OAuthDataDirectory
         const UnixFileMode groupOrOther = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
             | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
 
-        if ((System.IO.File.GetUnixFileMode(Path) & groupOrOther) != 0)
+        var directoryMode = System.IO.File.GetUnixFileMode(Path);
+        if ((directoryMode & UnixFileMode.OtherWrite) != 0)
+        {
+            // Anyone could replace the files in it, the signing key included.
+            return (warnings, $"The data directory {Path} can be changed by every user on this machine. Run: chmod 700 '{Path}', then run 'No2SQL oauth revoke-all' because the key may have been replaced.");
+        }
+
+        if ((directoryMode & groupOrOther) != 0)
         {
             warnings.Add($"The data directory {Path} can be accessed by other users. Run: chmod 700 '{Path}'");
         }
@@ -119,9 +126,9 @@ internal sealed class OAuthDataDirectory
             }
 
             var mode = System.IO.File.GetUnixFileMode(file);
-            if (name == KeysFile && (mode & UnixFileMode.OtherRead) != 0)
+            if (name == KeysFile && (mode & (UnixFileMode.OtherRead | UnixFileMode.OtherWrite)) != 0)
             {
-                return (warnings, $"The signing key file {file} is readable by every user on this machine. Run: chmod 600 '{file}', then run 'No2SQL oauth revoke-all' because the key may have been copied.");
+                return (warnings, $"The signing key file {file} can be read or changed by every user on this machine. Run: chmod 600 '{file}', then run 'No2SQL oauth revoke-all' because the key may have been copied or replaced.");
             }
 
             if ((mode & groupOrOther) != 0)
@@ -147,7 +154,7 @@ internal sealed class OAuthDataDirectory
             if (System.IO.File.Exists(file))
             {
                 objects.Add(name == KeysFile
-                    ? ($"The signing key file {file}", file, false, ", then run 'No2SQL oauth revoke-all' because the key may have been copied.")
+                    ? ($"The signing key file {file}", file, false, ", then run 'No2SQL oauth revoke-all' because the key may have been copied or replaced.")
                     : (file, file, false, ""));
             }
         }

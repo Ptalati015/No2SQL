@@ -9,7 +9,7 @@ namespace No2SQL.Hosting.OAuth;
 /// owner and the DACL of the data directory and of each file No2SQL keeps in it, <c>.lock</c> included (it is
 /// created with the directory's inherited ACL, not owner-only).
 /// <list type="bullet">
-/// <item>Refuses when Everyone, Users or Authenticated Users can read the directory or one of the files.</item>
+/// <item>Refuses when Everyone, Users or Authenticated Users can read or change the directory or one of the files.</item>
 /// <item>Warns when anyone else other than the current user, SYSTEM or Administrators has any access, and when
 /// the owner is not the current user.</item>
 /// </list>
@@ -29,10 +29,13 @@ internal static class WindowsDataDirectoryAcl
 
     private static readonly HashSet<string> EveryLocalUser = new(StringComparer.OrdinalIgnoreCase) { Everyone, Users, AuthenticatedUsers };
 
-    // FILE_READ_DATA (FILE_LIST_DIRECTORY on a directory), and the generic rights that include it.
-    private const uint ReadData = 0x1;
-    private const uint GenericRead = 0x80000000;
-    private const uint GenericAll = 0x10000000;
+    // Rights that let a holder read the contents or replace them (or grant itself that), refused for every
+    // local user: FILE_READ_DATA (list), FILE_WRITE_DATA (add a file), FILE_APPEND_DATA (add a directory),
+    // DELETE, WRITE_DAC, WRITE_OWNER and the generic read, write and all rights. On a directory also
+    // FILE_DELETE_CHILD (0x40), which lets the holder delete and so replace any file in it. Attributes,
+    // extended attributes, execute and SYNCHRONIZE stay a warning.
+    private const uint ReadOrChange = 0x1 | 0x2 | 0x4 | 0x10000 | 0x40000 | 0x80000 | 0x80000000 | 0x40000000 | 0x10000000;
+    private const uint DeleteChild = 0x40;
 
     // SYNCHRONIZE alone lets a holder wait on a handle it already has, nothing more.
     private const uint Synchronize = 0x100000;
@@ -61,7 +64,7 @@ internal static class WindowsDataDirectoryAcl
             warnings.Add($"{label} is owned by {name(ownerSid)}, not by {name(user.Sid)}, the user running No2SQL. Run: icacls \"{path}\" /setowner \"*{user.Sid}\"");
         }
 
-        var readers = new List<string>();
+        var refusedFor = new List<string>();
         var others = new List<string>();
         foreach (var entry in entries)
         {
@@ -70,23 +73,24 @@ internal static class WindowsDataDirectoryAcl
                 continue;
             }
 
-            var target = EveryLocalUser.Contains(entry.Sid) && (entry.Rights & (ReadData | GenericRead | GenericAll)) != 0 ? readers : others;
+            var refused = ReadOrChange | (isDirectory ? DeleteChild : 0);
+            var target = EveryLocalUser.Contains(entry.Sid) && (entry.Rights & refused) != 0 ? refusedFor : others;
             if (!target.Contains(entry.Sid, StringComparer.OrdinalIgnoreCase))
             {
                 target.Add(entry.Sid);
             }
         }
 
-        others.RemoveAll(sid => readers.Contains(sid, StringComparer.OrdinalIgnoreCase));
-        if (readers.Count == 0 && others.Count == 0)
+        others.RemoveAll(sid => refusedFor.Contains(sid, StringComparer.OrdinalIgnoreCase));
+        if (refusedFor.Count == 0 && others.Count == 0)
         {
             return null;
         }
 
-        var fix = FixCommand(path, isDirectory, user, [.. readers, .. others]);
-        if (readers.Count > 0)
+        var fix = FixCommand(path, isDirectory, user, [.. refusedFor, .. others]);
+        if (refusedFor.Count > 0)
         {
-            return $"{label} can be read by {Names(readers, name)}, so every user on this machine can read it. Run: {fix}{refusalSuffix}";
+            return $"{label} can be read or changed by {Names(refusedFor, name)}, so every user on this machine can read or replace it. Run: {fix}{refusalSuffix}";
         }
 
         warnings.Add($"{label} can be accessed by {Names(others, name)}. Run: {fix}");

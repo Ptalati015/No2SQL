@@ -30,6 +30,10 @@ public sealed class WindowsDataDirectoryAclTests : IDisposable
     private const uint Modify = 0x1301BF;
     private const uint FullControl = 0x1F01FF;
     private const uint WriteData = 0x2;
+    private const uint DeleteChild = 0x40;
+    private const uint WriteAttributes = 0x100;
+    private const uint WriteDac = 0x40000;
+    private const uint GenericWrite = 0x40000000;
     private const uint Synchronize = 0x100000;
     private const uint GenericRead = 0x80000000;
 
@@ -86,11 +90,15 @@ public sealed class WindowsDataDirectoryAclTests : IDisposable
     [InlineData(Users, ReadAndExecute, @"BUILTIN\Users")]
     [InlineData(AuthenticatedUsers, Modify, @"NT AUTHORITY\Authenticated Users")]
     [InlineData(Everyone, GenericRead, "Everyone")]
-    public void A_directory_every_local_user_can_read_is_refused(string sid, uint rights, string name)
+    [InlineData(Users, WriteData, @"BUILTIN\Users")]             // can add a file: plant one before No2SQL opens it
+    [InlineData(Users, DeleteChild, @"BUILTIN\Users")]           // can delete, so replace, any file in it
+    [InlineData(AuthenticatedUsers, WriteDac, @"NT AUTHORITY\Authenticated Users")]   // can grant itself read
+    [InlineData(Everyone, GenericWrite, "Everyone")]
+    public void A_directory_every_local_user_can_read_or_change_is_refused(string sid, uint rights, string name)
     {
         var (refusal, warnings) = Check(Me, Standard, Allow(Me, FullControl), Allow(sid, rights));
 
-        Assert.Equal($"{Label} can be read by {name}, so every user on this machine can read it. Run: icacls \"{Path}\" /inheritance:r /grant:r \"*{Me}:(OI)(CI)F\" /remove:g *{sid}", refusal);
+        Assert.Equal($"{Label} can be read or changed by {name}, so every user on this machine can read or replace it. Run: icacls \"{Path}\" /inheritance:r /grant:r \"*{Me}:(OI)(CI)F\" /remove:g *{sid}", refusal);
         Assert.Empty(warnings);
     }
 
@@ -100,23 +108,34 @@ public sealed class WindowsDataDirectoryAclTests : IDisposable
         var warnings = new List<string>();
         var refusal = Evaluate(@"The signing key file C:\no2sql\signing-keys.json", @"C:\no2sql\signing-keys.json", isDirectory: false, Me,
             [Allow(Me, FullControl), Allow(LocalService, ReadAndExecute), Allow(Everyone, ReadAndExecute), Allow(Everyone, Synchronize)],
-            Standard, Name, warnings, ", then run 'No2SQL oauth revoke-all' because the key may have been copied.");
+            Standard, Name, warnings, ", then run 'No2SQL oauth revoke-all' because the key may have been copied or replaced.");
 
         Assert.Equal(
-            $"The signing key file C:\\no2sql\\signing-keys.json can be read by Everyone, so every user on this machine can read it. Run: icacls \"C:\\no2sql\\signing-keys.json\" /inheritance:r /grant:r \"*{Me}:F\" /remove:g *{Everyone} *{LocalService}, then run 'No2SQL oauth revoke-all' because the key may have been copied.",
+            $"The signing key file C:\\no2sql\\signing-keys.json can be read or changed by Everyone, so every user on this machine can read or replace it. Run: icacls \"C:\\no2sql\\signing-keys.json\" /inheritance:r /grant:r \"*{Me}:F\" /remove:g *{Everyone} *{LocalService}, then run 'No2SQL oauth revoke-all' because the key may have been copied or replaced.",
             refusal);
     }
 
     [Theory]
     [InlineData(LocalService, ReadAndExecute)]
     [InlineData(SomeoneElse, FullControl)]
-    [InlineData(Users, WriteData)]   // every local user, but not reading
+    [InlineData(Users, WriteAttributes)]   // every local user, but neither reading nor changing the contents
     public void Access_by_anyone_else_is_a_warning(string sid, uint rights)
     {
         var (refusal, warnings) = Check(Me, Standard, Allow(Me, FullControl), Allow(sid, rights));
 
         Assert.Null(refusal);
         Assert.Equal($"{Label} can be accessed by {Name(sid)}. Run: icacls \"{Path}\" /inheritance:r /grant:r \"*{Me}:(OI)(CI)F\" /remove:g *{sid}", Assert.Single(warnings));
+    }
+
+    [Fact]
+    public void Delete_child_counts_only_on_a_directory()
+    {
+        var warnings = new List<string>();
+        var refusal = Evaluate(@"C:\no2sql\clients.json", @"C:\no2sql\clients.json", isDirectory: false, Me,
+            [Allow(Me, FullControl), Allow(Users, DeleteChild)], Standard, Name, warnings);
+
+        Assert.Null(refusal);
+        Assert.StartsWith(@"C:\no2sql\clients.json can be accessed by BUILTIN\Users.", Assert.Single(warnings));
     }
 
     [Fact]
@@ -226,7 +245,7 @@ public sealed class WindowsDataDirectoryAclTests : IDisposable
 
         var refusal = Prepare(setup, out _);
 
-        Assert.StartsWith($"The data directory {_scratch} can be read by {NameOf(WellKnownSidType.BuiltinUsersSid)}, so every user on this machine can read it. Run: icacls \"{_scratch}\" /inheritance:r /grant:r \"*", refusal);
+        Assert.StartsWith($"The data directory {_scratch} can be read or changed by {NameOf(WellKnownSidType.BuiltinUsersSid)}, so every user on this machine can read or replace it. Run: icacls \"{_scratch}\" /inheritance:r /grant:r \"*", refusal);
         Assert.EndsWith($"/remove:g *{Users}", refusal);
         var (exitCode, error) = Cli("list");
         Assert.Equal(1, exitCode);
@@ -245,8 +264,8 @@ public sealed class WindowsDataDirectoryAclTests : IDisposable
 
         var refusal = Prepare(setup, out _);
 
-        Assert.StartsWith($"The signing key file {keyFile} can be read by {NameOf(WellKnownSidType.WorldSid)}", refusal);
-        Assert.EndsWith($"/remove:g *{Everyone}, then run 'No2SQL oauth revoke-all' because the key may have been copied.", refusal);
+        Assert.StartsWith($"The signing key file {keyFile} can be read or changed by {NameOf(WellKnownSidType.WorldSid)}", refusal);
+        Assert.EndsWith($"/remove:g *{Everyone}, then run 'No2SQL oauth revoke-all' because the key may have been copied or replaced.", refusal);
         Assert.Equal(1, Cli("rotate-keys").ExitCode);
     }
 
@@ -293,6 +312,34 @@ public sealed class WindowsDataDirectoryAclTests : IDisposable
         File.SetUnixFileMode(keyFile, ownerOnly | UnixFileMode.OtherRead);
         var (exitCode, error) = Cli("revoke-all");
         Assert.Equal(1, exitCode);
-        Assert.Contains($"[No2SQL] The signing key file {keyFile} is readable by every user on this machine.", error);
+        Assert.Contains($"[No2SQL] The signing key file {keyFile} can be read or changed by every user on this machine.", error);
+
+        File.SetUnixFileMode(keyFile, ownerOnly | UnixFileMode.OtherWrite);
+        Assert.Contains($"[No2SQL] The signing key file {keyFile} can be read or changed by every user on this machine.", Cli("list").Error);
+    }
+
+    [Fact]
+    [UnsupportedOSPlatform("windows")]
+    public void Unix_start_up_and_the_oauth_commands_refuse_a_data_directory_every_user_can_change()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "Unix file modes.");
+        var setup = Setup();
+        Assert.Null(Prepare(setup, out _));
+        const UnixFileMode ownerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        File.SetUnixFileMode(_scratch, ownerOnly | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute);
+
+        try
+        {
+            var refusal = Prepare(setup, out _);
+
+            Assert.Equal($"The data directory {_scratch} can be changed by every user on this machine. Run: chmod 700 '{_scratch}', then run 'No2SQL oauth revoke-all' because the key may have been replaced.", refusal);
+            var (exitCode, error) = Cli("list");
+            Assert.Equal(1, exitCode);
+            Assert.Contains(refusal!, error);
+        }
+        finally
+        {
+            File.SetUnixFileMode(_scratch, ownerOnly);
+        }
     }
 }

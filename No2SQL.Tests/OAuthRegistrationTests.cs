@@ -118,7 +118,12 @@ public sealed class OAuthRegistrationTests : IDisposable
 
     [Theory]
     [InlineData("""{"redirect_uris":["https://a.example/cb"],"token_endpoint_auth_method":"client_secret_basic"}""")]
-    [InlineData("""{"redirect_uris":["https://a.example/cb"],"token_endpoint_auth_method":"private_key_jwt"}""")]
+    [InlineData("""{"redirect_uris":["https://a.example/cb"],"token_endpoint_auth_method":"client_secret_post"}""")]
+    [InlineData("""{"redirect_uris":["https://a.example/cb"],"token_endpoint_auth_method":"client_secret_jwt"}""")]
+    [InlineData("""{"redirect_uris":["https://a.example/cb"],"token_endpoint_auth_method":"tls_client_auth"}""")]
+    [InlineData("""{"redirect_uris":["https://a.example/cb"],"token_endpoint_auth_method":"PRIVATE_KEY_JWT"}""")]
+    [InlineData("""{"redirect_uris":["https://a.example/cb"],"token_endpoint_auth_method":["private_key_jwt"]}""")]
+    [InlineData("""{"redirect_uris":["https://a.example/cb"],"token_endpoint_auth_method":null}""")]
     [InlineData("""{"redirect_uris":["https://a.example/cb"],"grant_types":["client_credentials"]}""")]
     [InlineData("""{"redirect_uris":["https://a.example/cb"],"grant_types":["authorization_code","implicit"]}""")]
     [InlineData("""{"redirect_uris":["https://a.example/cb"],"response_types":["token"]}""")]

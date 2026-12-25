@@ -131,7 +131,7 @@ internal static partial class OAuthServerEndpoints
             return;
         }
 
-        if (!TryReadRegistration(body, out var name, out var redirectUris, out var error))
+        if (!TryReadRegistration(body, out var name, out var redirectUris, out var askedToAuthenticate, out var error))
         {
             server.Log.LogInformation("Registration from {ClientIp} refused: {Error}.", ip, error);
             await WriteError(context, 400, error);
@@ -148,6 +148,10 @@ internal static partial class OAuthServerEndpoints
 
         server.Log.LogInformation("Registered client {ClientId} from {ClientIp}, redirecting to {RedirectHosts}.",
             client.ClientId, ip, string.Join(", ", redirectUris.Select(RedirectUriRules.Describe).Distinct()));
+        if (askedToAuthenticate)
+        {
+            server.Log.LogInformation("Client {ClientId} asked for private_key_jwt; a registered client is a public client, and the answer says so.", client.ClientId);
+        }
 
         await WriteJson(context, 201, JsonSerializer.Serialize(new Dictionary<string, object>
         {
@@ -161,10 +165,11 @@ internal static partial class OAuthServerEndpoints
     }
 
     // Keeps only client_name and redirect_uris; refuses anything that asks for a secret or another grant (R5, R7).
-    private static bool TryReadRegistration(byte[] body, out string? name, out List<string> redirectUris, out string error)
+    private static bool TryReadRegistration(byte[] body, out string? name, out List<string> redirectUris, out bool askedToAuthenticate, out string error)
     {
         name = null;
         redirectUris = [];
+        askedToAuthenticate = false;
         error = "invalid_client_metadata";
         try
         {
@@ -175,10 +180,21 @@ internal static partial class OAuthServerEndpoints
                 return false;
             }
 
-            if (root.TryGetProperty("token_endpoint_auth_method", out var method)
-                && (method.ValueKind != JsonValueKind.String || method.GetString() != "none"))
+            // The metadata offers private_key_jwt since 1.2.1, for metadata-document clients, and a client
+            // that registers may ask for it here. A registration cannot have it: nothing from a registration
+            // is fetched or kept beyond the name and the redirect URIs (R7), so there would be no key to check
+            // an assertion against. Such a request is registered as the public client it was before 1.2.1,
+            // and the answer says token_endpoint_auth_method none, which RFC 7591 section 3.2.1 allows. A
+            // request for a shared secret is refused as before: that client would wait for a secret.
+            if (root.TryGetProperty("token_endpoint_auth_method", out var method))
             {
-                return false;
+                var asked = method.ValueKind == JsonValueKind.String ? method.GetString() : null;
+                if (asked is not ("none" or ClientAssertionValidator.Method))
+                {
+                    return false;
+                }
+
+                askedToAuthenticate = asked == ClientAssertionValidator.Method;
             }
 
             if (!AllIn(root, "grant_types", ["authorization_code", "refresh_token"], mustContain: "authorization_code")
@@ -509,28 +525,43 @@ internal static partial class OAuthServerEndpoints
         // code nor the refresh token. A request without an assertion is a public client's; the code or
         // refresh token of a client that authenticates is refused for it further down.
         string? authenticatedClient = null;
-        var authenticates = form.ContainsKey("client_assertion") || form.ContainsKey("client_assertion_type");
-        if (authenticates)
+        var clientId = Single(form, "client_id");
+        if (form.ContainsKey("client_assertion") || form.ContainsKey("client_assertion_type"))
         {
             var presented = Single(form, grantType == "authorization_code" ? "code" : "refresh_token");
             var owner = presented is null ? null
                 : grantType == "authorization_code" ? server.Codes.Owner(presented) : server.Grants.Owner(presented);
-            if (owner is not null)
+            if (owner is null)
+            {
+                // No live code or token: nothing is checked, and the request may have no client_id. It is
+                // answered below like any other unknown, used or expired code or token (a used one still
+                // revokes its family): the empty client matches nothing.
+                clientId ??= "";
+            }
+            else if (MetadataDocumentClients.IsMetadataDocumentUrl(owner.ClientId))
             {
                 authenticatedClient = await server.Assertions.AuthenticateAsync(
-                    Single(form, "client_assertion_type"), Single(form, "client_assertion"), Single(form, "client_id"), owner.ClientId, ip, context.RequestAborted);
+                    Single(form, "client_assertion_type"), Single(form, "client_assertion"), clientId, owner.ClientId, ip, context.RequestAborted);
                 if (authenticatedClient is null)
                 {
                     await WriteError(context, 400, "invalid_client");
                     return;
                 }
+
+                clientId = authenticatedClient;
+            }
+            else
+            {
+                // The code or token belongs to a registered client, which is a public client whatever it
+                // asked for when it registered (R7, R40): there is no key to check an assertion against, so
+                // the assertion is not looked at and proves nothing. The request is handled as that public
+                // client's, by client_id and the PKCE verifier as before 1.2.1. A client that believes it
+                // authenticates may leave out client_id; then the iss its assertion states stands in for it,
+                // unverified, which is worth exactly what the parameter is worth.
+                clientId ??= ClientAssertionValidator.UnverifiedIssuer(Single(form, "client_assertion"));
+                server.Log.LogInformation("Token request from {ClientIp}: client {ClientId} is a registered client, so its client assertion was not looked at.", ip, owner.ClientId);
             }
         }
-
-        // A request that tried to authenticate needs no client_id. When its code or token was not a live
-        // one, nothing was checked, and it is answered below like any other unknown, used or expired one
-        // (a used one still revokes its family): the empty client matches nothing.
-        var clientId = authenticatedClient ?? Single(form, "client_id") ?? (authenticates ? "" : null);
 
         if (grantType == "authorization_code")
         {

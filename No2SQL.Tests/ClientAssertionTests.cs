@@ -514,29 +514,158 @@ public sealed class ClientAssertionTests
     }
 
     [Fact]
-    public async Task A_client_that_did_not_declare_private_key_jwt_cannot_authenticate_with_an_assertion()
+    public async Task A_metadata_document_client_that_did_not_declare_private_key_jwt_cannot_authenticate_with_an_assertion()
     {
-        // A public metadata-document client whose host also publishes keys, and a registered (DCR) client.
+        // A public metadata-document client whose host also publishes keys.
         var hosts = new ClientHosts();
         hosts.Pages[ClientId] = () => Json(Document(jwksUri: null, change: d => d["token_endpoint_auth_method"] = "none"));
         using var server = ServerFor(hosts);
-        var registered = await server.RegisterAsync();
 
         var flow = await AuthorizeAsync(server);
         var (status, body) = await TokenAsync(server, CodeFields(flow, Sign(Claims(server))));
         Assert.Equal((HttpStatusCode.BadRequest, Failed), (status, body));
         Assert.Contains("refused: the metadata document of client.example.com does not declare private_key_jwt.", Refusal(server));
 
-        var dcrFlow = await server.AuthorizeFullyAsync(registered);
-        var (dcrStatus, dcrBody) = await TokenAsync(server, CodeFields(dcrFlow, Sign(Claims(server, clientId: registered)), registered));
-        Assert.Equal((HttpStatusCode.BadRequest, Failed), (dcrStatus, dcrBody));
-        Assert.Contains(server.Logs.Lines, line => line.Contains("refused: the client is not a metadata-document client."));
-
-        // As public clients, both still get their tokens, and no key set was ever asked for.
+        // As the public client it is, it still gets its tokens, and no key set was ever asked for.
         Assert.Equal(HttpStatusCode.OK, (await TokenAsync(server, CodeFields(flow, assertion: null, clientId: ClientId, type: null))).Status);
-        Assert.Equal(HttpStatusCode.OK, (await TokenAsync(server, CodeFields(dcrFlow, assertion: null, clientId: registered, type: null))).Status);
         Assert.Equal(0, hosts.Fetches(JwksUri));
         Assert.DoesNotContain("client_auth", File.ReadAllText(Path.Combine(server.DataDirectory, OAuthDataDirectory.GrantsFile)));
+    }
+
+    [Fact]
+    public async Task A_registration_that_asks_for_private_key_jwt_gives_the_public_client_it_was_before()
+    {
+        // The metadata offers private_key_jwt, so a client that registers (ChatGPT with "DCR") may ask for it.
+        var hosts = new ClientHosts();
+        using var server = ServerFor(hosts);
+        var request = new JsonObject
+        {
+            ["client_name"] = "Registers and asks for keys",
+            ["redirect_uris"] = new JsonArray("https://chatgpt.example/callback"),
+            ["token_endpoint_auth_method"] = "private_key_jwt",
+            ["token_endpoint_auth_signing_alg"] = "RS256",
+            ["jwks_uri"] = JwksUri,
+            ["jwks"] = JsonNode.Parse(DefaultKeySet()),
+        };
+
+        using var response = await server.RegisterRawAsync(request.ToJsonString());
+        var registered = JsonNode.Parse(await response.Content.ReadAsStringAsync(Cancel))!.AsObject();
+
+        // Registered, and the answer says what the client is here: a public client. Nothing of its keys is
+        // kept or fetched (R7).
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        Assert.Equal("none", (string)registered["token_endpoint_auth_method"]!);
+        Assert.Equal(["client_id", "client_id_issued_at", "redirect_uris", "token_endpoint_auth_method", "grant_types", "response_types"], registered.Select(member => member.Key));
+        var clientId = (string)registered["client_id"]!;
+        Assert.Contains(server.Logs.Lines, line => line.Contains($"Client {clientId} asked for private_key_jwt; a registered client is a public client, and the answer says so."));
+        Assert.DoesNotContain("jwks", File.ReadAllText(Path.Combine(server.DataDirectory, OAuthDataDirectory.ClientsFile)));
+
+        // It signs in and refreshes exactly as a client that asked for none: unverified on the pages, no assertion.
+        using var authorize = await server.AuthorizeAsync(BuiltinAuthServer.AuthorizeParameters(clientId, "https://chatgpt.example/callback", BuiltinAuthServer.NewPkce().Challenge));
+        Assert.Contains("Unverified client", await authorize.Content.ReadAsStringAsync(Cancel));
+        var signedIn = await server.SignInAsync(clientId, redirectUri: "https://chatgpt.example/callback");
+        Assert.Equal(HttpStatusCode.OK, await server.McpStatusAsync(signedIn.AccessToken));
+        Assert.Equal(HttpStatusCode.OK, (await server.RefreshAsync(signedIn.RefreshToken, clientId)).Status);
+
+        Assert.Equal(0, hosts.Fetches(JwksUri));
+        Assert.DoesNotContain("client_auth", File.ReadAllText(Path.Combine(server.DataDirectory, OAuthDataDirectory.GrantsFile)));
+    }
+
+    [Fact]
+    public async Task A_registered_client_that_sends_an_assertion_anyway_is_handled_as_the_public_client_it_is()
+    {
+        var hosts = new ClientHosts();
+        using var server = ServerFor(hosts);
+        var clientId = await server.RegisterAsync();
+        var other = await server.RegisterAsync();
+        string Assertion(string? issuer = null) => Sign(Claims(server, clientId: issuer ?? clientId), "RS256");
+        int Notes() => server.Logs.Lines.Count(line => line.Contains($"client {clientId} is a registered client, so its client assertion was not looked at."));
+
+        // With its client_id and the right verifier it gets its tokens and refreshes; the assertion plays
+        // no part, whatever it is.
+        var flow = await server.AuthorizeFullyAsync(clientId);
+        var (status, body) = await TokenAsync(server, CodeFields(flow, Assertion(), clientId));
+        Assert.True(status == HttpStatusCode.OK, body);
+        var (refreshed, refreshedBody) = await TokenAsync(server, RefreshFields((string)JsonNode.Parse(body)!["refresh_token"]!, Assertion(), clientId));
+        Assert.True(refreshed == HttpStatusCode.OK, refreshedBody);
+        var (junk, junkBody) = await TokenAsync(server, RefreshFields((string)JsonNode.Parse(refreshedBody)!["refresh_token"]!, "not-a-jwt", clientId));
+        Assert.True(junk == HttpStatusCode.OK, junkBody);
+        Assert.Equal(3, Notes());
+
+        // A client that believes it authenticates may leave out client_id: the iss its assertion states
+        // stands in for the parameter, for the code and for the refresh token.
+        var byIssuer = await server.AuthorizeFullyAsync(clientId);
+        var (issStatus, issBody) = await TokenAsync(server, CodeFields(byIssuer, Assertion()));
+        Assert.True(issStatus == HttpStatusCode.OK, issBody);
+        Assert.Equal(HttpStatusCode.OK, (await TokenAsync(server, RefreshFields((string)JsonNode.Parse(issBody)!["refresh_token"]!, Assertion()))).Status);
+
+        // That iss is worth what the parameter is worth. Another client's does not fit the code (which is
+        // used up, R19), and an assertion that states none leaves the request without a client.
+        var othersIssuer = await server.AuthorizeFullyAsync(clientId);
+        var (othersStatus, othersBody) = await TokenAsync(server, CodeFields(othersIssuer, Assertion(other)));
+        Assert.Equal((HttpStatusCode.BadRequest, InvalidGrant), (othersStatus, othersBody));
+        Assert.Equal(HttpStatusCode.BadRequest, (await TokenAsync(server, CodeFields(othersIssuer, Assertion(), clientId))).Status);
+
+        var noIssuer = await server.AuthorizeFullyAsync(clientId);
+        foreach (var unreadable in new[] { "not-a-jwt", Sign(Claims(server, c => c.Remove("iss"), clientId)), Sign(Claims(server, c => c["iss"] = new JsonArray(clientId), clientId)), "" })
+        {
+            var (missing, missingBody) = await TokenAsync(server, CodeFields(noIssuer, unreadable));
+            Assert.Equal(HttpStatusCode.BadRequest, missing);
+            Assert.Contains("\"invalid_request\"", missingBody);
+        }
+
+        Assert.Equal(HttpStatusCode.OK, (await TokenAsync(server, CodeFields(noIssuer, Assertion()))).Status);   // not used up by those
+
+        // The PKCE verifier counts exactly as without the assertion (R19).
+        var wrongVerifier = await server.AuthorizeFullyAsync(clientId);
+        var (wrong, wrongBody) = await TokenAsync(server, CodeFields(wrongVerifier with { Verifier = BuiltinAuthServer.NewPkce().Verifier }, Assertion(), clientId));
+        Assert.Equal((HttpStatusCode.BadRequest, InvalidGrant), (wrong, wrongBody));
+
+        // Not looked at: nothing was verified, fetched or remembered, and the families are a public client's.
+        Assert.DoesNotContain(server.Logs.Lines, line => line.Contains("Client assertion from"));
+        Assert.Equal(0, hosts.Fetches(JwksUri) + hosts.Fetches(ClientId));
+        Assert.DoesNotContain("client_auth", File.ReadAllText(Path.Combine(server.DataDirectory, OAuthDataDirectory.GrantsFile)));
+    }
+
+    [Theory]
+    [InlineData("not-a-jwt")]
+    [InlineData("a.b")]
+    [InlineData("a.b.c.d")]
+    [InlineData("eyJhbGciOiJFUzI1NiJ9..c2ln")]
+    [InlineData("eyJhbGciOiJFUzI1NiJ9.bm90IGpzb24.c2ln")]                       // payload: not json
+    [InlineData("eyJhbGciOiJFUzI1NiJ9.WyJpc3MiXQ.c2ln")]                         // payload: ["iss"]
+    [InlineData("eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOjd9.c2ln")]                       // {"iss":7}
+    [InlineData("eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiIifQ.c2ln")]                     // {"iss":""}
+    [InlineData("eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJhIiwiaXNzIjoiYiJ9.c2ln")]       // {"iss":"a","iss":"b"}
+    [InlineData("eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJhIn0=.c2ln")]                   // padding
+    [InlineData(null)]
+    public void The_stated_issuer_of_an_assertion_that_cannot_be_read_is_nothing(string? assertion) =>
+        Assert.Null(ClientAssertionValidator.UnverifiedIssuer(assertion));
+
+    [Fact]
+    public void The_stated_issuer_is_read_without_looking_at_the_header_or_the_signature()
+    {
+        Assert.Equal("a", ClientAssertionValidator.UnverifiedIssuer("eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJhIn0.c2ln"));
+        Assert.Equal("a", ClientAssertionValidator.UnverifiedIssuer("x.eyJpc3MiOiJhIn0.y"));
+        Assert.Equal(new string('i', 256), ClientAssertionValidator.UnverifiedIssuer("x." + B64("{\"iss\":\"" + new string('i', 256) + "\"}") + ".y"));
+        Assert.Null(ClientAssertionValidator.UnverifiedIssuer("x." + B64("{\"iss\":\"" + new string('i', 257) + "\"}") + ".y"));
+    }
+
+    [Fact]
+    public async Task The_check_itself_refuses_a_client_that_is_not_a_metadata_document()
+    {
+        // The token endpoint does not ask for this check for a registered client; if it ever did, the
+        // answer is no, before anything is fetched.
+        var hosts = new ClientHosts();
+        using var server = ServerFor(hosts);
+        var registered = await server.RegisterAsync();
+        var validator = server.Services.GetRequiredService<ClientAssertionValidator>();
+
+        var proven = await validator.AuthenticateAsync(AssertionType, Sign(Claims(server, clientId: registered)), registered, registered, "203.0.113.10", Cancel);
+
+        Assert.Null(proven);
+        Assert.Contains("refused: the client is not a metadata-document client.", Refusal(server));
+        Assert.Equal(0, hosts.Fetches(JwksUri) + hosts.Fetches(ClientId));
     }
 
     [Fact]
@@ -625,7 +754,7 @@ public sealed class ClientAssertionTests
     [InlineData("exp negative", "exp is missing or is not a date")]
     [InlineData("exp now", "the assertion has expired")]
     [InlineData("exp a second ago", "the assertion has expired")]
-    [InlineData("exp in 301 seconds", "exp is more than 5 minutes ahead")]
+    [InlineData("exp in 361 seconds", "exp is more than 5 minutes ahead")]
     [InlineData("exp in a year", "exp is more than 5 minutes ahead")]
     [InlineData("iat in 61 seconds", "iat or nbf is more than 60 seconds in the future")]
     [InlineData("nbf in 61 seconds", "iat or nbf is more than 60 seconds in the future")]
@@ -727,7 +856,7 @@ public sealed class ClientAssertionTests
             "exp negative" => Good(c => c["exp"] = -1),
             "exp now" => Good(c => c["exp"] = now),
             "exp a second ago" => Good(c => c["exp"] = now - 1),
-            "exp in 301 seconds" => Good(c => c["exp"] = now + 301),
+            "exp in 361 seconds" => Good(c => c["exp"] = now + 361),
             "exp in a year" => Good(c => c["exp"] = now + 31_536_000),
             "iat in 61 seconds" => Good(c => c["iat"] = now + 61),
             "nbf in 61 seconds" => Good(c => c["nbf"] = now + 61),
@@ -803,6 +932,7 @@ public sealed class ClientAssertionTests
     [InlineData("the issuer")]
     [InlineData("a list of one")]
     [InlineData("exp in exactly 5 minutes")]
+    [InlineData("exp in 5 minutes and the 60 seconds allowed for the client's clock")]
     [InlineData("iat and nbf 60 seconds ahead")]
     [InlineData("no iat and no nbf")]
     [InlineData("exp with a fraction")]
@@ -820,6 +950,7 @@ public sealed class ClientAssertionTests
                 case "the issuer": c["aud"] = BuiltinAuthServer.PublicUrl; break;
                 case "a list of one": c["aud"] = new JsonArray(TokenEndpoint); break;
                 case "exp in exactly 5 minutes": c["exp"] = now + 300; break;
+                case "exp in 5 minutes and the 60 seconds allowed for the client's clock": c["exp"] = now + 360; break;
                 case "iat and nbf 60 seconds ahead": c["iat"] = now + 60; c["nbf"] = now + 60; break;
                 case "no iat and no nbf": c.Remove("iat"); break;
                 case "exp with a fraction": c["exp"] = now + 59.5; break;

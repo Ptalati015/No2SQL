@@ -21,8 +21,9 @@ namespace No2SQL.Hosting.OAuth;
 /// assertion's <c>kid</c>; it is an RSA key of 2048 to 8192 bits or an EC key on the curve of the algorithm,
 /// never <c>oct</c>, and never a key from the assertion's own header (R35).</item>
 /// <item><c>aud</c> is one value: this server's token endpoint URL or its issuer, compared as strings (R36).</item>
-/// <item><c>exp</c> is required, in the future and at most 5 minutes ahead; <c>iat</c> and <c>nbf</c>, when
-/// present, are at most 60 seconds in the future (R37).</item>
+/// <item><c>exp</c> is required, in the future and at most 5 minutes ahead, with 60 seconds allowed for a
+/// client clock that runs ahead; <c>iat</c> and <c>nbf</c>, when present, are at most 60 seconds in the
+/// future (R37).</item>
 /// <item><c>jti</c> is required and is accepted once: it is remembered until <c>exp</c>, only after the
 /// signature verified, in a cache of at most 10,000 entries that refuses new assertions when full (R38).</item>
 /// <item>The key set is fetched under the rules of the metadata document itself (R8, R9), kept for at most
@@ -93,6 +94,35 @@ internal sealed class ClientAssertionValidator
         return clientId;
     }
 
+    /// <summary>
+    /// The <c>iss</c> an assertion states, unverified, or null when it cannot be read. Only for a registered
+    /// (public) client that sent an assertion and no <c>client_id</c> (R40): there the value stands in for
+    /// the parameter and proves as little as the parameter would.
+    /// </summary>
+    public static string? UnverifiedIssuer(string? assertion)
+    {
+        var parts = assertion?.Split('.');
+        if (parts is not { Length: 3 } || parts[1].Length is 0 or > 4096 || parts[1].Length % 4 == 1
+            || !parts[1].All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var payload = JsonDocument.Parse(Base64Url.DecodeFromChars(parts[1]), StrictJson);
+            return payload.RootElement.ValueKind == JsonValueKind.Object
+                && payload.RootElement.TryGetProperty("iss", out var issuer) && issuer.ValueKind == JsonValueKind.String
+                && issuer.GetString() is { Length: > 0 and <= MaxIdLength } value
+                ? value
+                : null;
+        }
+        catch (Exception ex) when (ex is JsonException or FormatException)
+        {
+            return null;
+        }
+    }
+
     private async Task<(string? ClientId, string? Reason)> CheckAsync(string? assertionType, string? assertion, string? clientIdParameter, string grantOwner, CancellationToken cancellationToken)
     {
         if (!string.Equals(assertionType, AssertionType, StringComparison.Ordinal))
@@ -132,7 +162,8 @@ internal sealed class ClientAssertionValidator
             return (null, "the assertion has expired");
         }
 
-        if (jwt.Expires > now + MaxLifetime)
+        // A client whose clock runs ahead by up to the allowed skew may still say "5 minutes from now".
+        if (jwt.Expires > now + MaxLifetime + MaxClockSkew)
         {
             return (null, "exp is more than 5 minutes ahead");
         }

@@ -13,7 +13,7 @@ writes, without Docker and without unpacking it, and fails if any of these is wr
   NO2SQL_MONGO_FILE variable, no --allow-anonymous in the entrypoint or command
 - the MCP name label and the OCI source, revision and version labels are present and whole
 
-Usage: container_image_gate.py ARCHIVE --version 1.2.0 [--min-runtime 10.0.15] [--require-revision]
+Usage: container_image_gate.py ARCHIVE --version 1.2.0 [--min-runtime 10.0.16] [--require-revision]
 """
 
 import argparse
@@ -60,7 +60,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("archive")
     parser.add_argument("--version", required=True)
-    parser.add_argument("--min-runtime", default="10.0.15")
+    parser.add_argument("--min-runtime", default="10.0.16")
     parser.add_argument("--require-revision", action="store_true",
                         help="fail when org.opencontainers.image.revision is missing (CI builds from git)")
     args = parser.parse_args()

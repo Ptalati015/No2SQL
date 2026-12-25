@@ -134,7 +134,7 @@ ChatGPT and claude.ai need a public `https://` URL. No2SQL serves plain HTTP on 
 
 ### Docker and Compose with Caddy
 
-The image is `ghcr.io/ptalati015/no2sql`, for linux-x64 and linux-arm64. It runs as the non-root user `app` (UID 1654), starts HTTP mode on `0.0.0.0:8787`, and works with a read-only root filesystem. It has no sign-in or secret baked in, so it refuses to start until you give it a token or an OAuth setting. Pin a version tag such as `:1.2.0` rather than `latest`, and update when a release ships, because releases carry .NET runtime patches.
+The image is `ghcr.io/ptalati015/no2sql`, for linux-x64 and linux-arm64. It runs as the non-root user `app` (UID 1654), starts HTTP mode on `0.0.0.0:8787`, and works with a read-only root filesystem. It has no sign-in or secret baked in, so it refuses to start until you give it a token or an OAuth setting. Pin a version tag such as `:1.2.1` rather than `latest`, and update when a release ships, because releases carry .NET runtime patches.
 
 The repository has a ready-made example in [`deploy/compose/`](../deploy/compose/): No2SQL behind [Caddy](https://caddyserver.com/), which gets a TLS certificate for your domain. Only Caddy publishes ports. You need a DNS name that points at the machine, with ports 80 and 443 open.
 
@@ -180,7 +180,7 @@ Running it:
 - `GET https://<NO2SQL_DOMAIN>/healthz` returns 200 without sign-in. It is rate-limited, so probe it 2 seconds or more apart. The image has no built-in `HEALTHCHECK`.
 - `docker inspect` shows port 8080. That comes from the .NET base image, and No2SQL ignores it.
 
-**Stdio from the same image.** For a local stdio server with no ports, run `docker run -i --rm -e NO2SQL_TRANSPORT=stdio -e NO2SQL_MONGO ghcr.io/ptalati015/no2sql:1.2.0` as the client's `command`, with `NO2SQL_MONGO` in the client's `env` config. `-e NO2SQL_MONGO` without a value passes the variable through, so the connection string never appears in the command.
+**Stdio from the same image.** For a local stdio server with no ports, run `docker run -i --rm -e NO2SQL_TRANSPORT=stdio -e NO2SQL_MONGO ghcr.io/ptalati015/no2sql:1.2.1` as the client's `command`, with `NO2SQL_MONGO` in the client's `env` config. `-e NO2SQL_MONGO` without a value passes the variable through, so the connection string never appears in the command.
 
 ### A tunnel, for testing
 

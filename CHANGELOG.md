@@ -2,6 +2,25 @@
 
 All notable changes to No2SQL are listed here, newest first.
 
+## 1.2.1 — 2027-01
+
+Fixes from the 1.2.0 checks: MySQL scripts with text keys, and a permission check for the sign-in data folder on Windows.
+
+### Added
+- Links to a business key (`chairTeacherId` to `Teachers.teacherId`) are inferred when the names and the values agree (#79).
+- The generated script starts with notes on anything it left out or changed (#79).
+- On Windows, the built-in sign-in checks the owner and permissions of `NO2SQL_DATA_DIR` and its files, `.lock` included. It refuses to start when Everyone, Users, Authenticated Users or INTERACTIVE can read or change them, and warns about any other account than you, SYSTEM and Administrators. Each message gives the `icacls` line that fixes it. `No2SQL oauth …` commands run the same check on every OS (#82).
+
+### Changed
+- Text key columns are `VARCHAR ... COLLATE utf8mb4_bin`, so keys that differ only by case or accent stay different, as in MongoDB (#79).
+- A relationship to an `_id` that is a number is inferred only for a field named after the collection (`statusId` for `Statuses`), because small numbers matched every numbered collection. This changes what `compare_id_fields_to_ids` lists for databases with numbered ids; add other links with `generate_sql_schema_advanced` (#79).
+- A data folder you made by hand directly under `C:\` inherits read access for Users, so built-in sign-in now refuses it. Run the `icacls` line in the message, or use the default `~/.no2sql` (#82).
+- On Unix, a signing key file or data folder that other users can write is now refused, as one they can read already was (#82).
+
+### Fixed
+- `generate_sql_schema` wrote a script MySQL refused (error 1170) when an `_id` or a reference held text. Key columns are now `VARCHAR` (#79).
+- `generate_sql_schema_advanced` ignored `toField` (#79).
+
 ## 1.2.0 — 2026-12
 
 Remote mode: host No2SQL yourself and use it from ChatGPT, claude.ai and the OpenAI Responses API. Stdio stays the default and is unchanged.

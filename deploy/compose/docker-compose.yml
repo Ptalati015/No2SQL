@@ -14,7 +14,7 @@ name: no2sql
 
 services:
   no2sql:
-    image: ghcr.io/ptalati015/no2sql:latest   # pin a version (for example :1.2.0) in production
+    image: ghcr.io/ptalati015/no2sql:latest   # pin a version (for example :1.2.1) in production
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

@@ -333,6 +333,8 @@ Recommended baseline:
 
 ## Build, Test, Publish
 
+Building from source needs a released .NET 10 SDK (10.0.100 or later), not a preview: `global.json` at the repo root pins the 10.0 SDK and refuses previews, which fail to compile the code.
+
 **Build solution:**
 ```bash
 dotnet build No2SQL.sln

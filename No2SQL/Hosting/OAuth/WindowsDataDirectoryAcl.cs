@@ -9,7 +9,7 @@ namespace No2SQL.Hosting.OAuth;
 /// owner and the DACL of the data directory and of each file No2SQL keeps in it, <c>.lock</c> included (it is
 /// created with the directory's inherited ACL, not owner-only).
 /// <list type="bullet">
-/// <item>Refuses when Everyone, Users or Authenticated Users can read or change the directory or one of the files.</item>
+/// <item>Refuses when Everyone, Users, Authenticated Users or INTERACTIVE (every user logged on at the console or by remote desktop) can read or change the directory or one of the files.</item>
 /// <item>Warns when anyone else other than the current user, SYSTEM or Administrators has any access, and when
 /// the owner is not the current user.</item>
 /// </list>
@@ -21,13 +21,14 @@ internal static class WindowsDataDirectoryAcl
 {
     public const string Everyone = "S-1-1-0";
     public const string AuthenticatedUsers = "S-1-5-11";
+    public const string Interactive = "S-1-5-4";
     public const string LocalSystem = "S-1-5-18";
     public const string Administrators = "S-1-5-32-544";
     public const string Users = "S-1-5-32-545";
     private const string CreatorOwner = "S-1-3-0";
     private const string OwnerRights = "S-1-3-4";
 
-    private static readonly HashSet<string> EveryLocalUser = new(StringComparer.OrdinalIgnoreCase) { Everyone, Users, AuthenticatedUsers };
+    private static readonly HashSet<string> EveryLocalUser = new(StringComparer.OrdinalIgnoreCase) { Everyone, Users, AuthenticatedUsers, Interactive };
 
     // Rights that let a holder read the contents or replace them (or grant itself that), refused for every
     // local user: FILE_READ_DATA (list), FILE_WRITE_DATA (add a file), FILE_APPEND_DATA (add a directory),

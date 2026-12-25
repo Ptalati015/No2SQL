@@ -87,7 +87,7 @@ internal sealed class OAuthDataDirectory
     /// Problems with the permissions of the directory and its files: warnings to log, and a refusal when
     /// every local user can read or replace what it protects. On Unix the refusal is for a signing key file
     /// that others can read or write, or a directory that others can write; on Windows it is for a directory
-    /// or file that Everyone, Users or Authenticated Users can read or change (see <see cref="WindowsDataDirectoryAcl"/>).
+    /// or file that Everyone, Users, Authenticated Users or INTERACTIVE can read or change (see <see cref="WindowsDataDirectoryAcl"/>).
     /// </summary>
     public (List<string> Warnings, string? Refusal) CheckPermissions()
     {

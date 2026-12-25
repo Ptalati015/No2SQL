@@ -63,6 +63,7 @@ public sealed class WindowsDataDirectoryAclTests : IDisposable
         Users => @"BUILTIN\Users",
         Everyone => "Everyone",
         AuthenticatedUsers => @"NT AUTHORITY\Authenticated Users",
+        Interactive => @"NT AUTHORITY\INTERACTIVE",
         _ => sid,
     };
 
@@ -94,6 +95,7 @@ public sealed class WindowsDataDirectoryAclTests : IDisposable
     [InlineData(Users, DeleteChild, @"BUILTIN\Users")]           // can delete, so replace, any file in it
     [InlineData(AuthenticatedUsers, WriteDac, @"NT AUTHORITY\Authenticated Users")]   // can grant itself read
     [InlineData(Everyone, GenericWrite, "Everyone")]
+    [InlineData(Interactive, ReadAndExecute, @"NT AUTHORITY\INTERACTIVE")]
     public void A_directory_every_local_user_can_read_or_change_is_refused(string sid, uint rights, string name)
     {
         var (refusal, warnings) = Check(Me, Standard, Allow(Me, FullControl), Allow(sid, rights));

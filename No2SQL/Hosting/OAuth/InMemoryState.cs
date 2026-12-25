@@ -7,7 +7,8 @@ namespace No2SQL.Hosting.OAuth;
 /// <summary>
 /// Authorization codes (threat model R19): 32 random bytes, kept in memory only as SHA-256 hashes with the
 /// client, redirect URI, PKCE challenge, scope and resource, valid for 60 seconds and usable once. A code
-/// presented again revokes the family created from it.
+/// presented again revokes the family created from it. A code issued to a client that authenticates
+/// (<c>private_key_jwt</c>, R34) is redeemed only by a request that carried that client's valid assertion.
 /// </summary>
 internal sealed class AuthorizationCodeStore(TimeProvider clock)
 {
@@ -21,7 +22,8 @@ internal sealed class AuthorizationCodeStore(TimeProvider clock)
     private readonly Dictionary<string, CodeRecord> _codes = new(StringComparer.Ordinal);
     private readonly object _gate = new();
 
-    public string Issue(string clientId, string redirectUri, string codeChallenge, string scope, string resource)
+    /// <param name="clientAuthenticates">True when the client's metadata document declares <c>private_key_jwt</c>.</param>
+    public string Issue(string clientId, string redirectUri, string codeChallenge, string scope, string resource, bool clientAuthenticates)
     {
         var code = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(32));
         var now = clock.GetUtcNow();
@@ -33,17 +35,36 @@ internal sealed class AuthorizationCodeStore(TimeProvider clock)
                 _codes.Remove(_codes.MinBy(c => c.Value.IssuedAt).Key);
             }
 
-            _codes[GrantStore.Hash(code)] = new CodeRecord(clientId, redirectUri, codeChallenge, scope, resource, now);
+            _codes[GrantStore.Hash(code)] = new CodeRecord(clientId, redirectUri, codeChallenge, scope, resource, now, clientAuthenticates);
         }
 
         return code;
     }
 
     /// <summary>
+    /// Whose code this is, without presenting it: the client of a code that is known, not yet presented and
+    /// not expired, and whether that client has to authenticate. Null for any other code. The token endpoint
+    /// asks before it looks at a client assertion, so that only the assertion of a code's own client is ever
+    /// checked (R34).
+    /// </summary>
+    public GrantOwner? Owner(string code)
+    {
+        var now = clock.GetUtcNow();
+        var hash = GrantStore.Hash(code);
+        lock (_gate)
+        {
+            return _codes.TryGetValue(hash, out var record) && record.Family is null && now - record.IssuedAt <= Lifetime
+                ? new GrantOwner(record.ClientId, record.ClientAuthenticates)
+                : null;
+        }
+    }
+
+    /// <summary>
     /// Redeems a code. Any presentation of a known code uses it up, whether or not the rest matches, so a
     /// stolen code cannot be tried twice. The unknown-code and wrong-verifier paths do the same work.
     /// </summary>
-    public CodeRedemption Redeem(string code, string clientId, string redirectUri, string codeVerifier)
+    /// <param name="authenticated">True when the request proved to come from <paramref name="clientId"/> with a client assertion.</param>
+    public CodeRedemption Redeem(string code, string clientId, string redirectUri, string codeVerifier, bool authenticated)
     {
         var now = clock.GetUtcNow();
         var hash = GrantStore.Hash(code);
@@ -67,7 +88,8 @@ internal sealed class AuthorizationCodeStore(TimeProvider clock)
             var matches = FixedEquals(verifierHash, record.CodeChallenge)
                 & string.Equals(record.ClientId, clientId, StringComparison.Ordinal)
                 & string.Equals(record.RedirectUri, redirectUri, StringComparison.Ordinal)
-                & now - record.IssuedAt <= Lifetime;
+                & now - record.IssuedAt <= Lifetime
+                & (authenticated | !record.ClientAuthenticates);
 
             return matches ? CodeRedemption.Redeemed(record) : CodeRedemption.Invalid;
         }
@@ -86,8 +108,11 @@ internal sealed class AuthorizationCodeStore(TimeProvider clock)
 }
 
 /// <summary>What a code was issued for. <see cref="Family"/> is set when the code is first presented.</summary>
-internal sealed class CodeRecord(string clientId, string redirectUri, string codeChallenge, string scope, string resource, DateTimeOffset issuedAt)
+internal sealed class CodeRecord(string clientId, string redirectUri, string codeChallenge, string scope, string resource, DateTimeOffset issuedAt, bool clientAuthenticates)
 {
+    /// <summary>The code was issued to a <c>private_key_jwt</c> client and is worth nothing without its assertion.</summary>
+    public bool ClientAuthenticates { get; } = clientAuthenticates;
+
     public string ClientId { get; } = clientId;
     public string RedirectUri { get; } = redirectUri;
     public string CodeChallenge { get; } = codeChallenge;

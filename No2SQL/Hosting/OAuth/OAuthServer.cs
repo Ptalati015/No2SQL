@@ -16,6 +16,7 @@ internal sealed class OAuthServer(
     LoginThrottle throttle,
     OwnerCredential owner,
     MetadataDocumentClients metadataClients,
+    ClientAssertionValidator assertions,
     AccessTokenIssuer tokens,
     SigningKeyStore keys,
     TimeProvider clock,
@@ -31,6 +32,7 @@ internal sealed class OAuthServer(
     public InteractionStore Interactions => interactions;
     public LoginThrottle Throttle => throttle;
     public OwnerCredential Owner => owner;
+    public ClientAssertionValidator Assertions => assertions;
     public AccessTokenIssuer Tokens => tokens;
     public SigningKeyStore Keys => keys;
     public TimeProvider Clock => clock;
@@ -40,7 +42,10 @@ internal sealed class OAuthServer(
 
     public string McpUrl => auth.McpUrl!;
 
-    /// <summary>The RFC 8414 metadata: exactly the keys of R2, in that order, from configuration only.</summary>
+    /// <summary>
+    /// The RFC 8414 metadata: exactly the keys of R2, in that order, from configuration only. Since 1.2.1 it
+    /// names private_key_jwt and, as RFC 8414 requires with it, the accepted signing algorithms (R33).
+    /// </summary>
     public string MetadataJson { get; } = JsonSerializer.Serialize(new Dictionary<string, object>
     {
         ["issuer"] = auth.Issuer!,
@@ -52,7 +57,8 @@ internal sealed class OAuthServer(
         ["response_types_supported"] = new[] { "code" },
         ["grant_types_supported"] = new[] { "authorization_code", "refresh_token" },
         ["code_challenge_methods_supported"] = new[] { "S256" },
-        ["token_endpoint_auth_methods_supported"] = new[] { "none" },
+        ["token_endpoint_auth_methods_supported"] = new[] { "none", ClientAssertionValidator.Method },
+        ["token_endpoint_auth_signing_alg_values_supported"] = ClientAssertionValidator.Algorithms,
         ["client_id_metadata_document_supported"] = true,
     });
 
@@ -113,6 +119,7 @@ internal static class OAuthServerSetup
         services.TryAddSingleton<ICimdAddressPolicy, PublicAddressPolicy>();
         services.TryAddSingleton<CimdHandlerFactory>(MetadataDocumentClients.CreateHandler);
         services.TryAddSingleton<MetadataDocumentClients>();
+        services.TryAddSingleton<ClientAssertionValidator>();
         services.TryAddSingleton<AccessTokenIssuer>();
         services.TryAddSingleton(sp => OwnerCredential.Resolve(auth.OwnerPassword, sp.GetRequiredService<OAuthDataDirectory>(), sp.GetRequiredService<TimeProvider>()).Credential);
         services.TryAddSingleton<OAuthServer>();

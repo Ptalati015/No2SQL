@@ -4,11 +4,25 @@ using System.Text;
 namespace No2SQL.Hosting.OAuth;
 
 /// <summary>A client as the authorization endpoint sees it, from a DCR registration or a fetched metadata document.</summary>
-internal sealed record ResolvedClient(string ClientId, bool IsMetadataDocument, string? Name, string? VerifiedHost, IReadOnlyList<string> RedirectUris)
+/// <param name="Keys">Set for a metadata-document client that declares <c>private_key_jwt</c>; null for a public client.</param>
+internal sealed record ResolvedClient(string ClientId, bool IsMetadataDocument, string? Name, string? VerifiedHost, IReadOnlyList<string> RedirectUris, ClientKeys? Keys = null)
 {
+    /// <summary>
+    /// True for a client that has to prove who it is at the token endpoint with a signed assertion
+    /// (<c>private_key_jwt</c>). The codes and refresh tokens issued to it are marked, so they are worth
+    /// nothing without that proof.
+    /// </summary>
+    public bool Authenticates => Keys is not null;
+
     /// <summary>Whether <paramref name="redirectUri"/> is one of this client's, by the matching rule of R5.</summary>
     public bool Allows(string redirectUri) => RedirectUris.Any(registered => RedirectUriRules.Matches(registered, redirectUri));
 }
+
+/// <summary>
+/// Where a <c>private_key_jwt</c> client publishes its public keys, and the signing algorithm its document
+/// pins (<c>token_endpoint_auth_signing_alg</c>), if it pins one.
+/// </summary>
+internal sealed record ClientKeys(string JwksUri, string? SigningAlgorithm);
 
 /// <summary>Redirect URI rules for registrations and authorization requests (threat model R5, R10).</summary>
 internal static class RedirectUriRules

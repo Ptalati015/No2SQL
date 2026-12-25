@@ -43,7 +43,7 @@ internal static partial class OAuthServerEndpoints
     private static readonly Dictionary<string, string> Descriptions = new(StringComparer.Ordinal)
     {
         ["invalid_request"] = "The request is missing a required parameter, repeats one, or has one that is not allowed.",
-        ["invalid_client"] = "The client is not known.",
+        ["invalid_client"] = "Client authentication failed.",
         ["invalid_grant"] = "The authorization code or refresh token is invalid, expired, used or was issued to another client.",
         ["unauthorized_client"] = "The client may not use this grant type.",
         ["unsupported_grant_type"] = "Only authorization_code and refresh_token are supported.",
@@ -444,7 +444,7 @@ internal static partial class OAuthServerEndpoints
     private static void Approve(HttpContext context, OAuthServer server, PendingAuthorization pending)
     {
         server.Clients.RecordApproval(pending.Client.ClientId, pending.RedirectUri, pending.Client.IsMetadataDocument);
-        var code = server.Codes.Issue(pending.Client.ClientId, pending.RedirectUri, pending.CodeChallenge, pending.Scope, pending.Resource);
+        var code = server.Codes.Issue(pending.Client.ClientId, pending.RedirectUri, pending.CodeChallenge, pending.Scope, pending.Resource, pending.Client.Authenticates);
         server.Log.LogInformation("Owner approved client {ClientId} for {RedirectHost}.", pending.Client.ClientId, RedirectUriRules.Describe(pending.RedirectUri));
 
         var parameters = new List<KeyValuePair<string, string?>> { new("code", code) };
@@ -456,7 +456,7 @@ internal static partial class OAuthServerEndpoints
         Redirect(context, pending.RedirectUri, parameters, StatusCodes.Status303SeeOther);
     }
 
-    // The token endpoint (R19 to R22).
+    // The token endpoint (R19 to R22, and R33 to R39 for clients that authenticate).
     private static async Task TokenAsync(HttpContext context, OAuthServer server)
     {
         var ip = ClientIp(context);
@@ -494,27 +494,57 @@ internal static partial class OAuthServerEndpoints
             return;
         }
 
-        switch (Single(form, "grant_type"))
+        var grantType = Single(form, "grant_type");
+        if (grantType is not ("authorization_code" or "refresh_token"))
         {
-            case "authorization_code":
-                await ExchangeCodeAsync(context, server, form);
-                return;
-            case "refresh_token":
-                await RefreshAsync(context, server, form);
-                return;
-            case null:
-                await WriteError(context, 400, "invalid_request");
-                return;
-            default:
-                await WriteError(context, 400, "unsupported_grant_type");
-                return;
+            await WriteError(context, 400, grantType is null ? "invalid_request" : "unsupported_grant_type");
+            return;
+        }
+
+        // Client authentication (R34): a request that carries an assertion, or only its type, is one that
+        // tries to authenticate. Its assertion is looked at only when the code or refresh token it presents
+        // is a live one, and only as the assertion of the client that code or token was issued to. So nobody
+        // without one can make this server verify a signature, fetch a document or a key set, or remember a
+        // jti, and all of it is behind the rate limit above. A request that fails here uses up neither the
+        // code nor the refresh token. A request without an assertion is a public client's; the code or
+        // refresh token of a client that authenticates is refused for it further down.
+        string? authenticatedClient = null;
+        var authenticates = form.ContainsKey("client_assertion") || form.ContainsKey("client_assertion_type");
+        if (authenticates)
+        {
+            var presented = Single(form, grantType == "authorization_code" ? "code" : "refresh_token");
+            var owner = presented is null ? null
+                : grantType == "authorization_code" ? server.Codes.Owner(presented) : server.Grants.Owner(presented);
+            if (owner is not null)
+            {
+                authenticatedClient = await server.Assertions.AuthenticateAsync(
+                    Single(form, "client_assertion_type"), Single(form, "client_assertion"), Single(form, "client_id"), owner.ClientId, ip, context.RequestAborted);
+                if (authenticatedClient is null)
+                {
+                    await WriteError(context, 400, "invalid_client");
+                    return;
+                }
+            }
+        }
+
+        // A request that tried to authenticate needs no client_id. When its code or token was not a live
+        // one, nothing was checked, and it is answered below like any other unknown, used or expired one
+        // (a used one still revokes its family): the empty client matches nothing.
+        var clientId = authenticatedClient ?? Single(form, "client_id") ?? (authenticates ? "" : null);
+
+        if (grantType == "authorization_code")
+        {
+            await ExchangeCodeAsync(context, server, form, clientId, authenticatedClient is not null);
+        }
+        else
+        {
+            await RefreshAsync(context, server, form, clientId, authenticatedClient is not null);
         }
     }
 
-    private static async Task ExchangeCodeAsync(HttpContext context, OAuthServer server, Dictionary<string, StringValues> form)
+    private static async Task ExchangeCodeAsync(HttpContext context, OAuthServer server, Dictionary<string, StringValues> form, string? clientId, bool authenticated)
     {
         var code = Single(form, "code");
-        var clientId = Single(form, "client_id");
         var redirectUri = Single(form, "redirect_uri");
         var verifier = Single(form, "code_verifier");
         if (code is null || clientId is null || redirectUri is null || verifier is null)
@@ -524,7 +554,7 @@ internal static partial class OAuthServerEndpoints
         }
 
         // A malformed verifier is answered like a wrong one: invalid_grant, after the same work.
-        var redemption = server.Codes.Redeem(code, clientId, redirectUri, PkceValue().IsMatch(verifier) ? verifier : "");
+        var redemption = server.Codes.Redeem(code, clientId, redirectUri, PkceValue().IsMatch(verifier) ? verifier : "", authenticated);
         if (redemption.ReusedFamily is { } family)
         {
             server.Grants.RevokeFamily(family);
@@ -541,7 +571,7 @@ internal static partial class OAuthServerEndpoints
         }
 
         var (jti, issuedAt, expires) = server.Tokens.Next();
-        var refreshToken = server.Grants.CreateGrant(record.Family!, record.ClientId, record.Scope, jti, expires);
+        var refreshToken = server.Grants.CreateGrant(record.Family!, record.ClientId, record.Scope, jti, expires, record.ClientAuthenticates || authenticated);
         if (refreshToken is null)
         {
             await WriteError(context, 400, "invalid_grant");
@@ -553,10 +583,9 @@ internal static partial class OAuthServerEndpoints
         await WriteTokens(context, accessToken, expires - issuedAt, refreshToken, record.Scope);
     }
 
-    private static async Task RefreshAsync(HttpContext context, OAuthServer server, Dictionary<string, StringValues> form)
+    private static async Task RefreshAsync(HttpContext context, OAuthServer server, Dictionary<string, StringValues> form, string? clientId, bool authenticated)
     {
         var token = Single(form, "refresh_token");
-        var clientId = Single(form, "client_id");
         if (token is null || clientId is null)
         {
             await WriteError(context, 400, "invalid_request");
@@ -565,7 +594,7 @@ internal static partial class OAuthServerEndpoints
 
         var requested = Single(form, "scope")?.Split(' ', StringSplitOptions.RemoveEmptyEntries).Distinct(StringComparer.Ordinal).ToList();
         var (jti, issuedAt, expires) = server.Tokens.Next();
-        var result = server.Grants.Refresh(token, clientId, requested, jti, expires);
+        var result = server.Grants.Refresh(token, clientId, requested, jti, expires, authenticated);
         switch (result.Outcome)
         {
             case RefreshOutcome.Rotated:

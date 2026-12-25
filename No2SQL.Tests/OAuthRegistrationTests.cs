@@ -32,7 +32,7 @@ public sealed class OAuthRegistrationTests : IDisposable
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
             Assert.Equal(
-                """{"issuer":"https://mcp.example.test","authorization_endpoint":"https://mcp.example.test/authorize","token_endpoint":"https://mcp.example.test/token","jwks_uri":"https://mcp.example.test/jwks","registration_endpoint":"https://mcp.example.test/register","scopes_supported":["mcp:tools","offline_access"],"response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"client_id_metadata_document_supported":true}""",
+                """{"issuer":"https://mcp.example.test","authorization_endpoint":"https://mcp.example.test/authorize","token_endpoint":"https://mcp.example.test/token","jwks_uri":"https://mcp.example.test/jwks","registration_endpoint":"https://mcp.example.test/register","scopes_supported":["mcp:tools","offline_access"],"response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none","private_key_jwt"],"token_endpoint_auth_signing_alg_values_supported":["RS256","RS384","RS512","PS256","PS384","PS512","ES256","ES384","ES512"],"client_id_metadata_document_supported":true}""",
                 await response.Content.ReadAsStringAsync(Cancel));
         }
     }

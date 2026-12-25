@@ -110,7 +110,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -I .github/scripts/container_image_gate.py dist/no2sql-image.tar \
-            --version "$VERSION" --min-runtime 10.0.15 --require-revision
+            --version "$VERSION" --min-runtime 10.0.16 --require-revision
           digest="sha256:$(skopeo inspect --raw "oci-archive:dist/no2sql-image.tar:$VERSION" | sha256sum | cut -d' ' -f1)"
           echo "Image index digest: $digest"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"

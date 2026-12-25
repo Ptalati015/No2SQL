@@ -111,9 +111,33 @@ jobs:
           set -euo pipefail
           python3 -I .github/scripts/container_image_gate.py dist/no2sql-image.tar \
             --version "$VERSION" --min-runtime 10.0.16 --require-revision
-          digest="sha256:$(skopeo inspect --raw "oci-archive:dist/no2sql-image.tar:$VERSION" | sha256sum | cut -d' ' -f1)"
+
+          # skopeo's oci-archive: transport untars as the runner user and chowns each entry to the
+          # owner in the tar (0:0 from the SDK), which an unprivileged user may not do. So the
+          # archive is unpacked into an OCI layout without owners and read with the oci: transport.
+          # The bytes are the same, so the digest is the one the gate checked.
+          mkdir -p dist/oci
+          tar -xf dist/no2sql-image.tar -C dist/oci --no-same-owner
+          digest="sha256:$(skopeo inspect --raw "oci:dist/oci:$VERSION" | sha256sum | cut -d' ' -f1)"
           echo "Image index digest: $digest"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      # The publish job's copy, to a local OCI layout instead of GHCR, so a dry run (and every tag
+      # run) proves the copy keeps the checked digest before anything is pushed.
+      - name: Rehearse the publish copy
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.gate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          skopeo copy --all --preserve-digests "oci:dist/oci:$VERSION" "oci:$RUNNER_TEMP/rehearsal:$VERSION"
+          copied="sha256:$(skopeo inspect --raw "oci:$RUNNER_TEMP/rehearsal:$VERSION" | sha256sum | cut -d' ' -f1)"
+          if [[ "$copied" != "$DIGEST" ]]; then
+            echo "The copy has $copied, expected $DIGEST."
+            exit 1
+          fi
+          echo "Copy keeps $DIGEST"
 
       - name: Upload image archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -149,8 +173,11 @@ jobs:
           DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           set -euo pipefail
-          archive="dist/no2sql-image.tar"
-          actual="sha256:$(skopeo inspect --raw "oci-archive:$archive:$VERSION" | sha256sum | cut -d' ' -f1)"
+          # Unpacked without owners and read with oci:, as in the build job (oci-archive: fails to chown).
+          layout="dist/oci"
+          mkdir -p "$layout"
+          tar -xf dist/no2sql-image.tar -C "$layout" --no-same-owner
+          actual="sha256:$(skopeo inspect --raw "oci:$layout:$VERSION" | sha256sum | cut -d' ' -f1)"
           if [[ "$actual" != "$DIGEST" ]]; then
             echo "Archive digest $actual is not the checked digest $DIGEST."
             exit 1
@@ -160,9 +187,9 @@ jobs:
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           auth=(--authfile "$HOME/.docker/config.json")
 
-          skopeo copy --all --preserve-digests "${auth[@]}" "oci-archive:$archive:$VERSION" "docker://$IMAGE:$VERSION"
+          skopeo copy --all --preserve-digests "${auth[@]}" "oci:$layout:$VERSION" "docker://$IMAGE:$VERSION"
           if [[ "$VERSION" != *-* ]]; then
-            skopeo copy --all --preserve-digests "${auth[@]}" "oci-archive:$archive:$VERSION" "docker://$IMAGE:latest"
+            skopeo copy --all --preserve-digests "${auth[@]}" "oci:$layout:$VERSION" "docker://$IMAGE:latest"
           fi
 
           pushed="sha256:$(skopeo inspect --raw "${auth[@]}" "docker://$IMAGE:$VERSION" | sha256sum | cut -d' ' -f1)"

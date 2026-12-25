@@ -333,7 +333,7 @@ Recommended baseline:
 
 ## Build, Test, Publish
 
-Building from source needs a released .NET 10 SDK (10.0.100 or later), not a preview: `global.json` at the repo root pins the 10.0 SDK and refuses previews, which fail to compile the code.
+Building from source needs a released .NET 10 SDK, not a preview: 10.0.116, 10.0.405 or later, the SDKs that carry the 10.0.16 runtime. `global.json` at the repo root refuses previews (they fail to compile the code) and older SDKs.
 
 **Build solution:**
 ```bash

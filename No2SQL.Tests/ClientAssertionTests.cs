@@ -443,7 +443,8 @@ public sealed class ClientAssertionTests
         var (_, firstBody) = await TokenAsync(server, CodeFields(flow, Sign(Claims(server))));
         var first = JsonNode.Parse(firstBody)!;
         Assert.Equal(HttpStatusCode.OK, await server.McpStatusAsync((string)first["access_token"]!));
-        var (again, againBody) = await TokenAsync(server, CodeFields(flow, Sign(Claims(server))));
+        var withUsedCode = Sign(Claims(server));
+        var (again, againBody) = await TokenAsync(server, CodeFields(flow, withUsedCode));
         Assert.Equal((HttpStatusCode.BadRequest, InvalidGrant), (again, againBody));
         Assert.Equal(HttpStatusCode.Unauthorized, await server.McpStatusAsync((string)first["access_token"]!));
         Assert.Equal(HttpStatusCode.BadRequest, (await TokenAsync(server, RefreshFields((string)first["refresh_token"]!, Sign(Claims(server))))).Status);
@@ -452,10 +453,18 @@ public sealed class ClientAssertionTests
         var old = (string)(await SignInAsync(server))["refresh_token"]!;
         var (_, rotatedBody) = await TokenAsync(server, RefreshFields(old, Sign(Claims(server))));
         var rotated = JsonNode.Parse(rotatedBody)!;
-        var (reused, reusedBody) = await TokenAsync(server, RefreshFields(old, Sign(Claims(server))));
+        var withUsedToken = Sign(Claims(server));
+        var (reused, reusedBody) = await TokenAsync(server, RefreshFields(old, withUsedToken));
         Assert.Equal((HttpStatusCode.BadRequest, InvalidGrant), (reused, reusedBody));
         Assert.Equal(HttpStatusCode.Unauthorized, await server.McpStatusAsync((string)rotated["access_token"]!));
         Assert.Equal(HttpStatusCode.BadRequest, (await TokenAsync(server, RefreshFields((string)rotated["refresh_token"]!, Sign(Claims(server))))).Status);
+
+        // A used code or token is not a live one: the assertions sent with them were not looked at, so
+        // they are still good for a new code and its refresh token.
+        Assert.DoesNotContain(server.Logs.Lines, line => line.Contains("Client assertion from"));
+        var (fresh, freshBody) = await TokenAsync(server, CodeFields(await AuthorizeAsync(server), withUsedCode));
+        Assert.True(fresh == HttpStatusCode.OK, freshBody);
+        Assert.Equal(HttpStatusCode.OK, (await TokenAsync(server, RefreshFields((string)JsonNode.Parse(freshBody)!["refresh_token"]!, withUsedToken))).Status);
     }
 
     [Fact]

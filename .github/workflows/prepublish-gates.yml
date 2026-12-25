@@ -66,6 +66,35 @@ jobs:
           test -n "$dll"
           python3 -I .github/scripts/mcp_http_leak_test.py -- dotnet "$dll"
 
+      # The HTTP smoke test's MongoDB stub needs Python 3.14 for zstd (compression.zstd). The
+      # interpreter is only used by the next step: update-environment is off, so the other steps keep
+      # the runner's python3 (the hash-pinned gate requirements have no 3.14 wheels).
+      - name: Set up Python 3.14 for the HTTP smoke test
+        id: smoke-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          update-environment: false
+
+      # P2-11: the built server in HTTP mode against mongo_wire_stub.py (standard library only).
+      # Static token: handshake, 10 read-only tools, tool errors with reasons, 401 with
+      # WWW-Authenticate, Host/Origin/Content-Type/body-size refusals, security headers, audit lines,
+      # 429 with Retry-After, no secret in logs or responses. The tools with compressors=snappy, zlib
+      # and zstd (1.0.1 to 1.1.2 failed every call with zlib). An external identity provider over
+      # https: protected resource metadata, wrong audience, issuer or expiry refused. The built-in
+      # sign-in: exact metadata keys, the whole sign-in, refresh, and `oauth revoke-all` cutting
+      # both tokens off within 2 s.
+      - name: MCP HTTP smoke test
+        timeout-minutes: 5
+        shell: bash
+        env:
+          SMOKE_PYTHON: ${{ steps.smoke-python.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          dll="$(find No2SQL/bin/Release -name No2SQL.dll -print -quit)"
+          test -n "$dll"
+          "$SMOKE_PYTHON" -I .github/scripts/mcp_http_smoke_test.py -- dotnet "$dll"
+
       # server.json must validate against its own $schema, and both READMEs must carry
       # the exact "mcp-name: <server.json name>" marker the MCP Registry checks.
       # P2-9: the server version, the NuGet entry and the OCI image tag must all equal the csproj

@@ -333,7 +333,7 @@ Recommended baseline:
 
 ## Build, Test, Publish
 
-Building from source needs a released .NET 10 SDK, not a preview: 10.0.116, 10.0.405 or later, the SDKs that carry the 10.0.16 runtime. `global.json` at the repo root refuses previews (they fail to compile the code) and older SDKs.
+Building from source needs a released .NET 10 SDK, not a preview: 10.0.116, 10.0.405 or later, the SDKs that carry the 10.0.16 runtime. `global.json` at the repo root refuses previews (they fail to compile the code) and older SDKs. A 4xx SDK must be 10.0.405 or later: `global.json` cannot refuse 10.0.400 to 10.0.404, which carry an older runtime, and CI's runtime gate refuses a release built on one.
 
 **Build solution:**
 ```bash

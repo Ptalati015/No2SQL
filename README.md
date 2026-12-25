@@ -308,7 +308,7 @@ All tools only read from MongoDB. Each one carries MCP tool annotations that mar
 | `test_connectivity` | Checks that the server is running. It doesn't contact MongoDB and works even when `NO2SQL_MONGO` is not set. |
 | `list_databases` | Lists the databases you can analyze: only those in `NO2SQL_ALLOWED_DATABASES` when it is set, and never `admin`, `config` or `local` unless `NO2SQL_BLOCK_SYSTEM_DATABASES` is `false`. |
 | `list_inferred_relationships` | Lists the ID-like fields (such as `userId`) in each collection. |
-| `compare_id_fields_to_ids` | Infers relationships by matching ID-like field values to `_id` values, or to another collection's own unique key (`chairTeacherId` to `teacherId` in `Teachers`), with a confidence score. A numeric `_id` counts only for a field named after its collection (`statusId` for `Statuses`). |
+| `compare_id_fields_to_ids` | Infers relationships by matching ID-like field values to `_id` values, or to another collection's own unique key (`chairTeacherId` to `teacherId` in `Teachers`), with a confidence score. A numeric `_id` counts only when the field's name ends with the collection's name and `Id` (`statusId` or `previousStatusId` for `Statuses`). |
 | `generate_sql_schema` | Generates a SQL script with CREATE TABLE statements, indexes and foreign keys. A `-- NOTES` block at the top says what it left out or changed, and why. |
 | `generate_sql_schema_advanced` | Same as above, plus relationships you supply yourself, returned as JSON with tables, foreign keys, indexes, notes and the full script. |
 | `generate_seeders_for_collection` | Generates SQL INSERT statements for up to 1000 documents of one collection. |

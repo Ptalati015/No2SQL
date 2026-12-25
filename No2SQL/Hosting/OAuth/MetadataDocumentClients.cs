@@ -116,6 +116,7 @@ internal sealed class MetadataDocumentClients : IDisposable
     public static readonly TimeSpan TotalTimeout = TimeSpan.FromSeconds(5);
     public const int MaxDocumentBytes = 64 * 1024;
     public const int FetchesPerMinute = 10;
+    public const int MaxLoggedAuthMethodLength = 64;
     public static readonly TimeSpan SuccessCache = TimeSpan.FromHours(1);
     public static readonly TimeSpan FailureCache = TimeSpan.FromMinutes(5);
 
@@ -358,7 +359,7 @@ internal sealed class MetadataDocumentClients : IDisposable
             if (root.TryGetProperty("token_endpoint_auth_method", out var method)
                 && (method.ValueKind != JsonValueKind.String || method.GetString() != "none"))
             {
-                return Refuse(host, "token_endpoint_auth_method is not none");
+                return Refuse(host, $"token_endpoint_auth_method is not none (the document declares {DescribeAuthMethod(method)})");
             }
 
             if (!root.TryGetProperty("redirect_uris", out var uris) || uris.ValueKind != JsonValueKind.Array
@@ -395,6 +396,44 @@ internal sealed class MetadataDocumentClients : IDisposable
         return uri.Scheme == Uri.UriSchemeHttp
             ? RedirectUriRules.IsLoopbackHost(uri)
             : string.Equals(uri.IdnHost.TrimEnd('.'), host.TrimEnd('.'), StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// The method a refused document declares, for the log line, so the owner can see what the client asks
+    /// for. The value is public but comes from a document any host can serve, so only the characters of the
+    /// registered method names (ASCII letters, digits, <c>_</c> and <c>-</c>) are printed, anything else as
+    /// <c>?</c>, and no more than <see cref="MaxLoggedAuthMethodLength"/> characters.
+    /// </summary>
+    internal static string DescribeAuthMethod(JsonElement method)
+    {
+        if (method.ValueKind != JsonValueKind.String)
+        {
+            return method.ValueKind switch
+            {
+                JsonValueKind.Null => "null, not a string",
+                JsonValueKind.True or JsonValueKind.False => "a boolean, not a string",
+                JsonValueKind.Number => "a number, not a string",
+                JsonValueKind.Array => "an array, not a string",
+                _ => "an object, not a string",
+            };
+        }
+
+        var value = method.GetString()!;
+        if (value.Length == 0)
+        {
+            return "an empty string";
+        }
+
+        var shown = string.Create(Math.Min(value.Length, MaxLoggedAuthMethodLength), value, static (span, source) =>
+        {
+            for (var i = 0; i < span.Length; i++)
+            {
+                var c = source[i];
+                span[i] = char.IsAsciiLetterOrDigit(c) || c is '_' or '-' ? c : '?';
+            }
+        });
+
+        return value.Length > MaxLoggedAuthMethodLength ? $"{shown}... ({value.Length} characters)" : shown;
     }
 
     private ResolvedClient? Refuse(string host, string reason)

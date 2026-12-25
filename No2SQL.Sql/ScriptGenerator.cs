@@ -48,6 +48,8 @@ public class ScriptGenerator
     /// <list type="bullet">
     /// <item>A key column (primary key, foreign key column, referenced column) never gets a type MySQL cannot
     /// index: text becomes VARCHAR, as long as the longest sampled value and at least 255.</item>
+    /// <item>A text key column, and every column a foreign key joins it to, gets COLLATE utf8mb4_bin, so
+    /// keys that differ only by case or accent stay different, as they are in MongoDB.</item>
     /// <item>A foreign key column takes the type of the column it points at when the two would not be
     /// compatible, for example INT and BIGINT.</item>
     /// <item>A relationship with <see cref="Relationship.ToField"/> points at that column, which gets a
@@ -79,6 +81,7 @@ public class ScriptGenerator
             {
                 plan.Columns.Insert(0, plan.PrimaryKey);
                 plan.Types[plan.PrimaryKey] = $"VARCHAR({MinKeyLength})";
+                plan.BinaryColumns.Add(plan.PrimaryKey);
             }
 
             plans[col.Name] = plan;
@@ -183,7 +186,28 @@ public class ScriptGenerator
             notes.Add($"{Label(column.Table.Name)}.{Label(column.Column)} holds {sampledType} values in the sampled documents. The column is {finalType}, to match {Label(link.To.Name)}.{Label(link.ToColumn)} that it points at.");
         }
 
-        // 5. A referenced column that is not the primary key needs a unique key.
+        // 5. A text key compares byte by byte, as it does in MongoDB, where 'abc' and 'ABC' are two keys.
+        //    MySQL wants both sides of a foreign key in the same collation, so the collation follows the
+        //    links: an ObjectId column joined to a text key gets it too. Columns of ObjectId-only links,
+        //    which hold nothing but lower-case hex, stay as they are.
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var link in links)
+            {
+                if (!IsCharacterType(link.From.Types[link.FromColumn]) || !IsCharacterType(link.To.Types[link.ToColumn]))
+                    continue;
+
+                if (link.From.BinaryColumns.Contains(link.FromColumn) != link.To.BinaryColumns.Contains(link.ToColumn))
+                {
+                    link.From.BinaryColumns.Add(link.FromColumn);
+                    link.To.BinaryColumns.Add(link.ToColumn);
+                    changed = true;
+                }
+            }
+        }
+
+        // 6. A referenced column that is not the primary key needs a unique key.
         foreach (var link in links)
         {
             if (link.ToColumn != link.To.PrimaryKey && !link.To.UniqueColumns.Contains(link.ToColumn))
@@ -192,7 +216,7 @@ public class ScriptGenerator
             }
         }
 
-        // 6. Tables, foreign keys, indexes.
+        // 7. Tables, foreign keys, indexes.
         foreach (var plan in plans.Values)
         {
             output.Tables.Add(GenerateCreateTable(plan));
@@ -214,7 +238,7 @@ public class ScriptGenerator
             }
         }
 
-        // 7. Build full script
+        // 8. Build full script
         var sb = new StringBuilder();
 
         if (notes.Count > 0)
@@ -247,6 +271,9 @@ public class ScriptGenerator
     private const int MinKeyLength = 255;
     private const int MaxNameLength = 64;
 
+    // The default collation of utf8mb4 ignores case and accents; this one compares the bytes.
+    private const string BinaryCollation = "utf8mb4_bin";
+
     private sealed class TablePlan
     {
         public TablePlan(CollectionSchema source)
@@ -266,6 +293,9 @@ public class ScriptGenerator
         public List<string> Columns { get; } = new();
         public Dictionary<string, string> Types { get; } = new(StringComparer.Ordinal);
         public List<string> UniqueColumns { get; } = new();
+
+        // Text key columns, which get the binary collation when they end up with a character type.
+        public HashSet<string> BinaryColumns { get; } = new(StringComparer.Ordinal);
     }
 
     private sealed record Link(TablePlan From, string FromColumn, TablePlan To, string ToColumn);
@@ -292,6 +322,7 @@ public class ScriptGenerator
         var longest = plan.Source.MaxStringLength.GetValueOrDefault(column);
         var length = Math.Clamp(longest, MinKeyLength, MaxKeyLength);
         plan.Types[column] = $"VARCHAR({length})";
+        plan.BinaryColumns.Add(column);
 
         if (longest > MaxKeyLength)
         {
@@ -494,6 +525,10 @@ $@"(
         foreach (var column in plan.Columns)
         {
             var sqlType = plan.Types[column];
+            if (plan.BinaryColumns.Contains(column) && IsCharacterType(sqlType))
+            {
+                sqlType += $" COLLATE {BinaryCollation}";
+            }
 
             table.Columns.Add(new SqlColumnDefinition
             {

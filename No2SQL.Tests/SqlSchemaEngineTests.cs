@@ -17,6 +17,9 @@ public sealed class SqlSchemaEngineTests
 {
     private static readonly ObjectId[] Ids = [.. Enumerable.Range(1, 9).Select(i => new ObjectId($"65a0000000000000000000{i:x2}"))];
 
+    // What a text key column carries, so that keys compare byte by byte as they do in MongoDB.
+    private const string Bin = " COLLATE utf8mb4_bin";
+
     private static BsonDocument Doc(params (string Name, BsonValue Value)[] fields) =>
         new(fields.Select(f => new BsonElement(f.Name, f.Value)));
 
@@ -58,6 +61,7 @@ public sealed class SqlSchemaEngineTests
             Assert.DoesNotMatch("^(TEXT|JSON)", from);
             Assert.DoesNotMatch("^(TEXT|JSON)", to);
             Assert.True(from == to || (from.StartsWith("VARCHAR") && to.StartsWith("VARCHAR")), $"{fk.ConstraintName}: {from} cannot reference {to}");
+            Assert.True(from.EndsWith(Bin) == to.EndsWith(Bin), $"{fk.ConstraintName}: {from} and {to} are not in the same collation");
             Assert.True(tables[fk.ToTable].PrimaryKey == fk.ToColumn || tables[fk.ToTable].UniqueColumns.Contains(fk.ToColumn), $"{fk.ConstraintName}: the target has no unique key");
             Assert.True(fk.ConstraintName.Length <= 64, fk.ConstraintName);
             if (tables[fk.FromTable].PrimaryKey == fk.FromColumn)
@@ -237,6 +241,63 @@ public sealed class SqlSchemaEngineTests
     }
 
     [Fact]
+    public void A_numbered_primary_key_is_linked_only_by_a_field_named_after_its_collection()
+    {
+        // Violet's QA case: statusId 1..3 is found among the _id values of every collection numbered from 1.
+        var samples = Samples(
+            ("Statuses", [.. Enumerable.Range(1, 3).Select(i => Doc(("_id", i), ("label", $"s{i}")))]),
+            ("Visits", [.. Enumerable.Range(1, 6).Select(i => Doc(("_id", i), ("previousStatusId", 1 + (i % 3))))]),
+            ("hugeRefs", [Doc(("_id", 1L)), Doc(("_id", 2L))]),
+            ("ratings", [Doc(("_id", 1.0)), Doc(("_id", 2.0)), Doc(("_id", 3.0))]),
+            ("prices", [Doc(("_id", new BsonDecimal128(1m))), Doc(("_id", new BsonDecimal128(3m)))]),
+            ("Boxes", [.. Enumerable.Range(1, 3).Select(i => Doc(("_id", Ids[i]), ("statusId", i), ("status_id", (long)i), ("ownerId", i)))]));
+
+        Assert.Equal(
+            "Boxes.statusId -> Statuses.(primary key); Boxes.status_id -> Statuses.(primary key); Visits.previousStatusId -> Statuses.(primary key)",
+            Links(samples));
+        Assert.All(SchemaAnalyzer.InferRelationships(samples), link => Assert.Equal(1.0, link.Confidence));
+    }
+
+    [Fact]
+    public void A_primary_key_that_is_not_a_number_is_linked_by_its_values_alone_as_before()
+    {
+        var samples = Samples(
+            ("users", [Doc(("_id", Ids[0])), Doc(("_id", Ids[1]))]),
+            ("plans", [Doc(("_id", "free")), Doc(("_id", "pro"))]),
+            ("notes", [Doc(("_id", Ids[2]), ("ownerId", Ids[0]), ("tierId", "pro"), ("reviewerId", Ids[1].ToString()))]));
+
+        Assert.Equal(
+            "notes.ownerId -> users.(primary key); notes.reviewerId -> users.(primary key); notes.tierId -> plans.(primary key)",
+            Links(samples));
+    }
+
+    [Fact]
+    public void Only_the_numbers_among_mixed_primary_key_values_need_the_name()
+    {
+        // tagId holds 1, 2, "red" and "blue"; labels._id holds 1, 2 and "red".
+        var samples = Samples(
+            ("labels", [Doc(("_id", 1)), Doc(("_id", 2)), Doc(("_id", "red"))]),
+            ("tags", [Doc(("_id", 1)), Doc(("_id", 2)), Doc(("_id", "red"))]),
+            ("posts", [Doc(("_id", Ids[0]), ("tagId", 1)), Doc(("_id", Ids[1]), ("tagId", 2)), Doc(("_id", Ids[2]), ("tagId", "red")), Doc(("_id", Ids[3]), ("tagId", "blue"))]));
+
+        var links = SchemaAnalyzer.InferRelationships(samples).ToDictionary(r => r.ToCollection, r => r.Confidence);
+
+        Assert.Equal(0.25, links["labels"]);   // "red" only: the name does not point at labels
+        Assert.Equal(0.75, links["tags"]);     // 1, 2 and "red"
+    }
+
+    [Fact]
+    public void A_numbered_key_field_of_a_collection_without_an_id_field_is_linked_by_its_own_name_too()
+    {
+        // Not a real MongoDB collection (those always have _id), but the analysis accepts such documents.
+        var samples = Samples(
+            ("Staff", [Doc(("employeeId", 1), ("name", "A")), Doc(("employeeId", 2), ("name", "B"))]),
+            ("Tasks", [Doc(("_id", Ids[0]), ("employeeId", 1), ("reviewerEmployeeId", 2), ("roomId", 2))]));
+
+        Assert.Equal("Tasks.employeeId -> Staff.(primary key); Tasks.reviewerEmployeeId -> Staff.(primary key)", Links(samples));
+    }
+
+    [Fact]
     public void An_embedded_collection_is_never_a_target()
     {
         var samples = Samples(
@@ -254,17 +315,19 @@ public sealed class SqlSchemaEngineTests
     {
         var output = Script(School());
 
-        Assert.Equal("VARCHAR(255)", Column(output, "departments", "_id"));
-        Assert.Equal("VARCHAR(255)", Column(output, "departments", "chairTeacherId"));
-        Assert.Equal("VARCHAR(255)", Column(output, "Teachers", "teacherId"));
-        Assert.Equal("VARCHAR(255)", Column(output, "Teachers", "departmentId"));
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "departments", "_id"));
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "departments", "chairTeacherId"));
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "Teachers", "teacherId"));
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "Teachers", "departmentId"));
         Assert.Equal("VARCHAR(24)", Column(output, "Teachers", "_id"));
         Assert.Equal("TEXT", Column(output, "Teachers", "name"));
         Assert.Equal("TEXT", Column(output, "departments", "name"));
 
         Assert.Equal("Teachers.departmentId -> departments._id; departments.chairTeacherId -> Teachers.teacherId", Fk(output));
         Assert.Equal(["teacherId"], output.Tables.Single(t => t.TableName == "Teachers").UniqueColumns);
-        Assert.Contains("  `_id` VARCHAR(255) NOT NULL", output.FullScript);
+        Assert.Contains("  `_id` VARCHAR(255) COLLATE utf8mb4_bin NOT NULL", output.FullScript);
+        Assert.Contains("  `chairTeacherId` VARCHAR(255) COLLATE utf8mb4_bin ,", output.FullScript);
+        Assert.Contains("  `_id` VARCHAR(24) NOT NULL", output.FullScript);
         Assert.Contains("  UNIQUE KEY `uq_Teachers_teacherId` (`teacherId`)", output.FullScript);
         Assert.Contains("REFERENCES `Teachers`(`teacherId`)\n        ON DELETE SET NULL;", output.FullScript.ReplaceLineEndings("\n"));
         Assert.DoesNotContain("TEXT NOT NULL", output.FullScript);
@@ -284,7 +347,7 @@ public sealed class SqlSchemaEngineTests
 
         var output = Script(samples);
 
-        Assert.Equal(expected, Column(output, "things", "_id"));
+        Assert.Equal(expected + Bin, Column(output, "things", "_id"));
         Assert.Equal("TEXT", Column(output, "things", "label"));
         Assert.Equal(noted ? 1 : 0, output.Notes.Count);
         if (noted)
@@ -292,6 +355,111 @@ public sealed class SqlSchemaEngineTests
             Assert.Equal("'things'.'_id' is a key with values of up to 1000 characters. MySQL can index 768, so the column is VARCHAR(768) and longer values will not fit.", output.Notes[0]);
             Assert.StartsWith("-- NOTES\n-- 'things'.'_id' is a key", output.FullScript.ReplaceLineEndings("\n"));
         }
+    }
+
+    [Fact]
+    public void Text_keys_that_differ_only_by_case_or_accent_stay_different_keys()
+    {
+        // Violet's QA case: MongoDB keeps abc, ABC, resume and résumé apart; MySQL's default collation does not (error 1062).
+        var samples = Samples(
+            ("codes", [Doc(("_id", "abc"), ("label", "x")), Doc(("_id", "ABC"), ("label", "x")), Doc(("_id", "resume")), Doc(("_id", "résumé"))]),
+            ("Tags", [Doc(("_id", Ids[0]), ("tagId", "go")), Doc(("_id", Ids[1]), ("tagId", "Go"))]),
+            ("uses", [Doc(("_id", Ids[2]), ("codeId", "ABC"), ("tagId", "Go"), ("note", "n")), Doc(("_id", Ids[3]), ("codeId", "résumé"), ("tagId", "go"))]));
+
+        var output = Script(samples);
+
+        Assert.Equal("uses.codeId -> codes._id; uses.tagId -> Tags.tagId", Fk(output));
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "codes", "_id"));       // a primary key
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "Tags", "tagId"));      // a unique key
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "uses", "codeId"));     // foreign key columns
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "uses", "tagId"));
+        Assert.Contains("  `tagId` VARCHAR(255) COLLATE utf8mb4_bin ,", output.FullScript);
+        Assert.Contains("  `_id` VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,", output.FullScript);
+
+        // Not keys: ordinary text, and ObjectId keys that no text key is joined to.
+        Assert.Equal("TEXT", Column(output, "codes", "label"));
+        Assert.Equal("TEXT", Column(output, "uses", "note"));
+        Assert.Equal("VARCHAR(24)", Column(output, "Tags", "_id"));
+        Assert.Equal("VARCHAR(24)", Column(output, "uses", "_id"));
+        Assert.Empty(output.Notes);
+    }
+
+    [Fact]
+    public void ObjectId_keys_and_number_keys_are_declared_as_before()
+    {
+        var samples = Samples(
+            ("users", [Doc(("_id", Ids[0])), Doc(("_id", Ids[1]))]),
+            ("Statuses", [Doc(("_id", 1)), Doc(("_id", 2))]),
+            ("orders", [Doc(("_id", Ids[2]), ("userId", Ids[0]), ("statusId", 2)), Doc(("_id", Ids[3]), ("userId", Ids[1]), ("statusId", 1))]));
+
+        var output = Script(samples);
+
+        Assert.Equal("orders.statusId -> Statuses._id; orders.userId -> users._id", Fk(output));
+        Assert.DoesNotContain("COLLATE", output.FullScript);
+        Assert.Equal(("VARCHAR(24)", "VARCHAR(24)", "INT", "INT"),
+            (Column(output, "users", "_id"), Column(output, "orders", "userId"), Column(output, "Statuses", "_id"), Column(output, "orders", "statusId")));
+    }
+
+    [Fact]
+    public void The_collation_of_a_text_key_follows_every_foreign_key_it_is_joined_by()
+    {
+        // logs.roomRef is text and points at the ObjectId key of rooms; so do desks.roomId and, through
+        // desks._id, chairs.deskId. Every column of that chain has to be in one collation.
+        var samples = Samples(
+            ("rooms", [Doc(("_id", Ids[0])), Doc(("_id", Ids[1]))]),
+            ("desks", [Doc(("_id", Ids[2]), ("roomId", Ids[0])), Doc(("_id", Ids[3]), ("roomId", Ids[1]))]),
+            ("chairs", [Doc(("_id", Ids[4]), ("deskId", Ids[2]))]),
+            ("lamps", [Doc(("_id", Ids[5]), ("chairId", Ids[4]))]),
+            ("logs", [Doc(("_id", Ids[6]), ("roomRefId", Ids[1].ToString()))]));
+
+        var output = Script(samples);
+
+        Assert.Equal("chairs.deskId -> desks._id; desks.roomId -> rooms._id; lamps.chairId -> chairs._id; logs.roomRefId -> rooms._id", Fk(output));
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "logs", "roomRefId"));
+        Assert.Equal("VARCHAR(24)" + Bin, Column(output, "rooms", "_id"));
+        Assert.Equal("VARCHAR(24)" + Bin, Column(output, "desks", "roomId"));
+
+        // Not joined to the text column by any foreign key.
+        Assert.Equal("VARCHAR(24)", Column(output, "desks", "_id"));
+        Assert.Equal("VARCHAR(24)", Column(output, "chairs", "deskId"));
+        Assert.Equal("VARCHAR(24)", Column(output, "lamps", "chairId"));
+        Assert.Equal("VARCHAR(24)", Column(output, "logs", "_id"));
+    }
+
+    [Fact]
+    public void A_column_joined_to_text_keys_on_both_sides_carries_the_collation_along()
+    {
+        // B.aId is a foreign key to the text key of A and, as a unique key, the target of C.ref.
+        var samples = Samples(
+            ("A", [Doc(("_id", "a1")), Doc(("_id", "a2"))]),
+            ("B", [Doc(("_id", Ids[0]), ("aId", "a1")), Doc(("_id", Ids[1]), ("aId", "a2"))]),
+            ("C", [Doc(("_id", Ids[2]), ("ref", Ids[0])), Doc(("_id", Ids[3]), ("ref", Ids[1]))]),
+            ("D", [Doc(("_id", Ids[4]), ("cRef", Ids[2]))]));
+
+        var output = Script(samples,
+            new UserRelationshipOverride { FromCollection = "C", FromField = "ref", ToCollection = "B", ToField = "_id" },
+            new UserRelationshipOverride { FromCollection = "B", FromField = "_id", ToCollection = "A", ToField = "_id" },
+            new UserRelationshipOverride { FromCollection = "D", FromField = "cRef", ToCollection = "C", ToField = "ref" });
+
+        Assert.Equal("B._id -> A._id; B.aId -> A._id; C.ref -> B._id; D.cRef -> C.ref", Fk(output));
+        Assert.All(new[] { ("A", "_id"), ("B", "_id"), ("B", "aId"), ("C", "ref"), ("D", "cRef") },
+            column => Assert.EndsWith(Bin, Column(output, column.Item1, column.Item2)));
+        Assert.Equal("VARCHAR(24)", Column(output, "C", "_id"));
+        Assert.Equal("VARCHAR(24)", Column(output, "D", "_id"));
+    }
+
+    [Fact]
+    public void A_text_column_that_takes_a_number_type_carries_no_collation()
+    {
+        var samples = Samples(
+            ("Statuses", [Doc(("_id", 1)), Doc(("_id", 2))]),
+            ("orders", [Doc(("_id", Ids[0]), ("statusId", "1")), Doc(("_id", Ids[1]), ("statusId", "2"))]));
+
+        var output = Script(samples);
+
+        Assert.Equal("orders.statusId -> Statuses._id", Fk(output));
+        Assert.Equal("INT", Column(output, "orders", "statusId"));
+        Assert.DoesNotContain("COLLATE", output.FullScript);
     }
 
     [Fact]
@@ -327,8 +495,10 @@ public sealed class SqlSchemaEngineTests
 
         var output = Script(samples);
 
-        Assert.Equal("VARCHAR(24)", Column(output, "Rooms", "_id"));
-        Assert.Equal("VARCHAR(255)", Column(output, "Courses", "roomId"));
+        // MySQL wants both sides in one collation (error 3780 otherwise), so the ObjectId key follows the text column.
+        Assert.Equal("VARCHAR(24)" + Bin, Column(output, "Rooms", "_id"));
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "Courses", "roomId"));
+        Assert.Equal("VARCHAR(24)", Column(output, "Courses", "_id"));
         Assert.Equal("Courses.roomId -> Rooms._id", Fk(output));
     }
 
@@ -342,8 +512,9 @@ public sealed class SqlSchemaEngineTests
         var output = Script(samples, new UserRelationshipOverride { FromCollection = "visits", FromField = "host", ToCollection = "staff", ToField = "badge" });
 
         Assert.Equal("visits.host -> staff.badge", Fk(output));
-        Assert.Equal("VARCHAR(255)", Column(output, "visits", "host"));
-        Assert.Equal("VARCHAR(255)", Column(output, "staff", "badge"));
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "visits", "host"));
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "staff", "badge"));
+        Assert.Equal("TEXT", Column(output, "staff", "team"));
         Assert.Contains("UNIQUE KEY `uq_staff_badge` (`badge`)", output.FullScript);
         Assert.Empty(output.Notes);
     }
@@ -399,8 +570,8 @@ public sealed class SqlSchemaEngineTests
         var output = Script(Samples(("empty", []), ("embedded_empty", [])));
 
         var table = Assert.Single(output.Tables);
-        Assert.Equal(("empty", "_id", "VARCHAR(255)"), (table.TableName, table.PrimaryKey, table.Columns.Single().SqlType));
-        Assert.Contains("`_id` VARCHAR(255) NOT NULL,\n  PRIMARY KEY (`_id`)", table.CreateTableSql.ReplaceLineEndings("\n"));
+        Assert.Equal(("empty", "_id", "VARCHAR(255)" + Bin), (table.TableName, table.PrimaryKey, table.Columns.Single().SqlType));
+        Assert.Contains("`_id` VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,\n  PRIMARY KEY (`_id`)", table.CreateTableSql.ReplaceLineEndings("\n"));
         Assert.Equal(["Collection 'empty' has no documents, so its table has only the key column '_id'."], output.Notes);
     }
 
@@ -423,7 +594,7 @@ public sealed class SqlSchemaEngineTests
 
         var output = Script(samples);
 
-        Assert.Equal("VARCHAR(255)", Column(output, "totals", "_id"));
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "totals", "_id"));
         Assert.Equal(["'totals'.'_id' is a key whose sampled value is not text, a number or an ObjectId. It is stored as VARCHAR(255)."], output.Notes);
     }
 
@@ -472,13 +643,13 @@ public sealed class SqlSchemaEngineTests
         var samples = Samples(
             ("cats", [Doc(("_id", 1))]),
             ("dogs", [Doc(("_id", "1"))]),
-            ("visits", [Doc(("_id", Ids[0]), ("petId", "1"))]));
+            ("visits", [Doc(("_id", Ids[0]), ("catId", "1"))]));
 
         var output = Script(samples);
 
-        Assert.Equal("visits.petId -> dogs._id", Fk(output));
-        Assert.Equal("VARCHAR(255)", Column(output, "visits", "petId"));
-        Assert.Equal(["No foreign key from 'visits'.'petId' to 'cats': the column points at columns of different types, and it can only have one."], output.Notes);
+        Assert.Equal("visits.catId -> dogs._id", Fk(output));
+        Assert.Equal("VARCHAR(255)" + Bin, Column(output, "visits", "catId"));
+        Assert.Equal(["No foreign key from 'visits'.'catId' to 'cats': the column points at columns of different types, and it can only have one."], output.Notes);
     }
 
     [Fact]

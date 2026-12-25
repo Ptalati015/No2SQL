@@ -159,6 +159,12 @@ public partial class SchemaAnalyzer
         if (sampled.PrimaryKeyField != null)
         {
             sampled.PrimaryKeyValues = ValuesOf(docs, sampled.PrimaryKeyField);
+            sampled.NumericPrimaryKeyValues = docs
+                .Where(d => d.Contains(sampled.PrimaryKeyField) && IsNumber(d.GetValue(sampled.PrimaryKeyField)))
+                .Select(d => Util.NormalizeId(d.GetValue(sampled.PrimaryKeyField)))
+                .Where(v => v is not null)
+                .Select(v => v!)
+                .ToHashSet();
         }
 
         // Discover ID-like fields
@@ -196,6 +202,9 @@ public partial class SchemaAnalyzer
 
         return sampled;
     }
+
+    private static bool IsNumber(BsonValue value) =>
+        value.BsonType is BsonType.Int32 or BsonType.Int64 or BsonType.Double or BsonType.Decimal128;
 
     private static HashSet<string> ValuesOf(List<BsonDocument> docs, string field) =>
         docs
@@ -299,6 +308,20 @@ public partial class SchemaAnalyzer
         return false;
     }
 
+    /// <summary>
+    /// True when the name of a field says it points at a document of the given collection: the name ends,
+    /// at the start of a word, with the collection's name and "id" (statusId, status_id and
+    /// previousStatusId for Statuses).
+    /// </summary>
+    public static bool NameRefersToCollection(string field, string collection) =>
+        NameRefersToKey(field, "id", collection);
+
+    // The same for the primary key of a sampled collection. It is _id in a real database; where a
+    // collection has none, the key field's own name counts as well (employeeId for the key employeeId).
+    private static bool NameRefersToPrimaryKey(string field, SampledCollection target) =>
+        NameRefersToCollection(field, target.Name)
+        || (target.PrimaryKeyField is { } key && key != "_id" && NameRefersToKey(field, key, target.Name));
+
     private static bool StartsAWord(string name, int index) =>
         !char.IsLetterOrDigit(name[index - 1])
         || (char.IsUpper(name[index]) && !char.IsUpper(name[index - 1]));
@@ -337,7 +360,9 @@ public partial class SchemaAnalyzer
     /// Infers the relationships between sampled collections. Reads no database.
     /// <list type="bullet">
     /// <item>An ID-like field points at another collection when its values are found among that collection's
-    /// primary key values (<see cref="Relationship.ToField"/> stays null).</item>
+    /// primary key values (<see cref="Relationship.ToField"/> stays null). A primary key value that is a
+    /// number counts only when the field's name says so as well, see <see cref="NameRefersToCollection"/>:
+    /// statusId with the values 1 to 3 points at Statuses, not at every collection numbered from 1.</item>
     /// <item>It points at an alternate key of another collection (<see cref="Relationship.ToField"/> is the
     /// key) when its values are found among the key's values and its name says so, see
     /// <see cref="NameRefersToKey"/>. Values alone are not enough here: small numbers match by accident.</item>
@@ -370,7 +395,8 @@ public partial class SchemaAnalyzer
                         continue;
 
                     string? toField = null;
-                    var confidence = Confidence(fkValues, target.PrimaryKeyValues);
+                    var confidence = Confidence(fkValues, target.PrimaryKeyValues,
+                        NameRefersToPrimaryKey(fkField, target) ? null : target.NumericPrimaryKeyValues);
 
                     foreach (var key in target.AlternateKeys)
                     {
@@ -403,10 +429,10 @@ public partial class SchemaAnalyzer
         return relationships;
     }
 
-    // The share of the field's values found among the key's values.
-    private static double Confidence(HashSet<string> fkValues, HashSet<string> keyValues)
+    // The share of the field's values found among the key's values, not counting the key values in `except`.
+    private static double Confidence(HashSet<string> fkValues, HashSet<string> keyValues, HashSet<string>? except = null)
     {
-        var matches = fkValues.Intersect(keyValues).Count();
+        var matches = fkValues.Count(value => keyValues.Contains(value) && except?.Contains(value) != true);
         return (double)matches / fkValues.Count;
     }
 
@@ -499,6 +525,13 @@ public class SampledCollection
     public Dictionary<string, HashSet<string>> IdLikeFieldValues { get; set; } = new();
     public string? PrimaryKeyField { get; set; }
     public HashSet<string> PrimaryKeyValues { get; set; } = new();
+
+    /// <summary>
+    /// The primary key values that are numbers in the sampled documents. Numbers match by accident
+    /// (every collection numbered from 1 holds 1, 2 and 3), so a field is linked to them only when its
+    /// name points at this collection too.
+    /// </summary>
+    public HashSet<string> NumericPrimaryKeyValues { get; set; } = new();
 
     /// <summary>
     /// Fields besides the primary key that identify a document, with their values: a field named after the

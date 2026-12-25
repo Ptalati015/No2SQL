@@ -119,7 +119,7 @@ internal class SchemaTools
 
 
     [McpServerTool(Title = "Infer relationships", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
-    [Description("Infers relationships by matching the values of ID-like fields against the _id values of other collections. It also matches a field whose name ends with another collection's own key field, such as chairTeacherId against teacherId in Teachers, or userId against id in users, when that key has a different value in every sampled document. Returns, for each match, the source collection, target collection and field, the target field when it is not _id, and a confidence percentage; use it to see which foreign keys generate_sql_schema will try to create.")]
+    [Description("Infers relationships by matching the values of ID-like fields against the _id values of other collections. An _id that is a number counts only when the field is named after that collection, such as statusId for Statuses, because small numbers match by accident. It also matches a field whose name ends with another collection's own key field, such as chairTeacherId against teacherId in Teachers, or userId against id in users, when that key has a different value in every sampled document. Returns, for each match, the source collection, target collection and field, the target field when it is not _id, and a confidence percentage; use it to see which foreign keys generate_sql_schema will try to create.")]
     public async Task<CallToolResult> CompareIdFieldsToIds(
         [Description("Name of the MongoDB database to analyze. Use list_databases to see the names you can use.")] string databaseName,
         CancellationToken cancellationToken = default)

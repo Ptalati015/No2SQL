@@ -108,6 +108,10 @@ internal sealed class PublicAddressPolicy : ICimdAddressPolicy
 /// connect callback so the connection goes to the checked address; no redirects; no proxy.</item>
 /// <item>Connect 3 s, total 5 s, 64 KiB, <c>application/json</c>; at most 10 fetches a minute; one at a time per
 /// host; successes cached 1 hour and failures 5 minutes, in memory only; never retried.</item>
+/// <item>A document may declare <c>token_endpoint_auth_method</c> <c>none</c> (a public client) or
+/// <c>private_key_jwt</c> with a <c>jwks_uri</c> (release 1.2.1, R33). The key set at that URL is fetched
+/// through <see cref="FetchKeySetAsync"/>: the same URL rules, address check, limits and fetch budget.
+/// Shared-secret methods are refused.</item>
 /// </list>
 /// </summary>
 internal sealed class MetadataDocumentClients : IDisposable
@@ -121,6 +125,10 @@ internal sealed class MetadataDocumentClients : IDisposable
     public static readonly TimeSpan FailureCache = TimeSpan.FromMinutes(5);
 
     private static readonly string[] ReservedSuffixes = [".localhost", ".local", ".internal", ".localdomain", ".home.arpa"];
+    private static readonly string[] DocumentMediaTypes = ["application/json"];
+    private static readonly string[] KeySetMediaTypes = ["application/json", "application/jwk-set+json"];
+    private const string DocumentLabel = "Client metadata document";
+    private const string KeySetLabel = "Client key set";
 
     private readonly IHostResolver _resolver;
     private readonly ICimdAddressPolicy _policy;
@@ -241,6 +249,32 @@ internal sealed class MetadataDocumentClients : IDisposable
         return await task.WaitAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// Fetches the key set of a <c>private_key_jwt</c> client from its <c>jwks_uri</c>, under the rules of a
+    /// metadata document (R8, R9): the URL rules of <see cref="CheckUrl"/>, public addresses only, no
+    /// redirects, no proxy, 5 s, 64 KiB, one fetch at a time per host and the same 10 fetches a minute.
+    /// The media type is <c>application/json</c> or <c>application/jwk-set+json</c> (RFC 7517).
+    /// Nothing is cached or retried here; the caller keeps the result.
+    /// </summary>
+    public async Task<KeySetFetch> FetchKeySetAsync(string jwksUri)
+    {
+        if (CheckUrl(jwksUri) is { } reason)
+        {
+            _log.LogWarning("Client key set refused: {Reason}.", reason);
+            return KeySetFetch.Failed;
+        }
+
+        var host = new Uri(jwksUri).IdnHost;
+        if (!_fetchLimit.TryAcquire("global", out _))
+        {
+            _log.LogWarning("Client key set from {Host} not fetched: more than {Limit} fetches in the last minute.", host, FetchesPerMinute);
+            return KeySetFetch.NotNow;
+        }
+
+        var body = await FetchBodyAsync(jwksUri, host, KeySetMediaTypes, KeySetLabel);
+        return body is null ? KeySetFetch.Failed : new KeySetFetch(body, Limited: false);
+    }
+
     public void Dispose() => _http.Dispose();
 
     private async Task<ResolvedClient?> FetchAndCacheAsync(string clientId)
@@ -281,6 +315,13 @@ internal sealed class MetadataDocumentClients : IDisposable
 
     private async Task<ResolvedClient?> FetchAsync(string clientId, string host)
     {
+        var body = await FetchBodyAsync(clientId, host, DocumentMediaTypes, DocumentLabel);
+        return body is null ? null : Validate(clientId, host, body);
+    }
+
+    // One guarded GET (R8, R9): the body, or null with the reason logged.
+    private async Task<byte[]?> FetchBodyAsync(string url, string host, string[] mediaTypes, string what)
+    {
         using var timeout = new CancellationTokenSource(TotalTimeout, _clock);
         SemaphoreSlim hostLock;
         lock (_gate)
@@ -296,32 +337,31 @@ internal sealed class MetadataDocumentClients : IDisposable
             await hostLock.WaitAsync(timeout.Token);
             try
             {
-                using var request = new HttpRequestMessage(HttpMethod.Get, clientId);
-                request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                foreach (var mediaType in mediaTypes)
+                {
+                    request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(mediaType));
+                }
+
                 using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
 
                 if (response.StatusCode != HttpStatusCode.OK)
                 {
-                    return Refuse(host, $"HTTP {(int)response.StatusCode}");
+                    return Refuse<byte[]>(what, host, $"HTTP {(int)response.StatusCode}");
                 }
 
-                if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "application/json", StringComparison.OrdinalIgnoreCase))
+                if (!mediaTypes.Contains(response.Content.Headers.ContentType?.MediaType, StringComparer.OrdinalIgnoreCase))
                 {
-                    return Refuse(host, "the response is not application/json");
+                    return Refuse<byte[]>(what, host, $"the response is not {string.Join(" or ", mediaTypes)}");
                 }
 
                 if (response.Content.Headers.ContentLength > MaxDocumentBytes)
                 {
-                    return Refuse(host, "the document is larger than 64 KiB");
+                    return Refuse<byte[]>(what, host, "the document is larger than 64 KiB");
                 }
 
                 var body = await ReadAtMostAsync(await response.Content.ReadAsStreamAsync(timeout.Token), MaxDocumentBytes, timeout.Token);
-                if (body is null)
-                {
-                    return Refuse(host, "the document is larger than 64 KiB");
-                }
-
-                return Validate(clientId, host, body);
+                return body ?? Refuse<byte[]>(what, host, "the document is larger than 64 KiB");
             }
             finally
             {
@@ -330,19 +370,20 @@ internal sealed class MetadataDocumentClients : IDisposable
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
         {
-            return Refuse(host, "no complete answer within 5 seconds");
+            return Refuse<byte[]>(what, host, "no complete answer within 5 seconds");
         }
         catch (Exception ex) when (ex is CimdAddressRefusedException || ex.InnerException is CimdAddressRefusedException)
         {
-            return Refuse(host, "the host resolves to an address that is not public");
+            return Refuse<byte[]>(what, host, "the host resolves to an address that is not public");
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or SocketException or System.Security.Authentication.AuthenticationException)
         {
-            return Refuse(host, $"the fetch failed ({ex.GetType().Name})");
+            return Refuse<byte[]>(what, host, $"the fetch failed ({ex.GetType().Name})");
         }
     }
 
-    // R10: the document's client_id is the URL, every redirect URI is on the same host (or loopback), and the client is public.
+    // R10: the document's client_id is the URL, every redirect URI is on the same host (or loopback), and the
+    // client is public or, with a jwks_uri that passes the URL rules, authenticates with private_key_jwt (R33).
     private ResolvedClient? Validate(string clientId, string host, byte[] body)
     {
         try
@@ -356,10 +397,20 @@ internal sealed class MetadataDocumentClients : IDisposable
                 return Refuse(host, "the document's client_id is not the URL it was fetched from");
             }
 
+            ClientKeys? keys = null;
             if (root.TryGetProperty("token_endpoint_auth_method", out var method)
                 && (method.ValueKind != JsonValueKind.String || method.GetString() != "none"))
             {
-                return Refuse(host, $"token_endpoint_auth_method is not none (the document declares {DescribeAuthMethod(method)})");
+                if (method.ValueKind != JsonValueKind.String || method.GetString() != ClientAssertionValidator.Method)
+                {
+                    return Refuse(host, $"token_endpoint_auth_method is neither none nor private_key_jwt (the document declares {DescribeAuthMethod(method)})");
+                }
+
+                keys = ReadClientKeys(root, out var keysReason);
+                if (keys is null)
+                {
+                    return Refuse(host, keysReason);
+                }
             }
 
             if (!root.TryGetProperty("redirect_uris", out var uris) || uris.ValueKind != JsonValueKind.Array
@@ -381,13 +432,53 @@ internal sealed class MetadataDocumentClients : IDisposable
             }
 
             var name = root.TryGetProperty("client_name", out var n) && n.ValueKind == JsonValueKind.String ? ClientNames.Clean(n.GetString()) : null;
-            _log.LogInformation("Client metadata document from {Host} accepted.", host);
-            return new ResolvedClient(clientId, IsMetadataDocument: true, name, host, redirectUris);
+            _log.LogInformation(
+                keys is null ? "Client metadata document from {Host} accepted." : "Client metadata document from {Host} accepted; the client signs in with private_key_jwt.",
+                host);
+            return new ResolvedClient(clientId, IsMetadataDocument: true, name, host, redirectUris, keys);
         }
         catch (JsonException)
         {
             return Refuse(host, "the document is not valid JSON");
         }
+    }
+
+    // What a private_key_jwt document must say about its keys: a jwks_uri that passes the same URL rules as
+    // the client_id (R8), no keys inside the document, and no pinned algorithm other than an asymmetric one.
+    private static ClientKeys? ReadClientKeys(JsonElement root, out string reason)
+    {
+        reason = "";
+        if (root.TryGetProperty("jwks", out _))
+        {
+            reason = "private_key_jwt with the keys inside the document (jwks) is not supported; the document needs a jwks_uri and no jwks";
+            return null;
+        }
+
+        if (!root.TryGetProperty("jwks_uri", out var uri) || uri.ValueKind != JsonValueKind.String)
+        {
+            reason = "private_key_jwt without a jwks_uri";
+            return null;
+        }
+
+        var jwksUri = uri.GetString()!;
+        if (CheckUrl(jwksUri) is { } urlReason)
+        {
+            reason = $"the jwks_uri cannot be used ({urlReason})";
+            return null;
+        }
+
+        string? algorithm = null;
+        if (root.TryGetProperty("token_endpoint_auth_signing_alg", out var alg))
+        {
+            algorithm = alg.ValueKind == JsonValueKind.String ? alg.GetString() : null;
+            if (algorithm is null || !ClientAssertionValidator.Algorithms.Contains(algorithm, StringComparer.Ordinal))
+            {
+                reason = "token_endpoint_auth_signing_alg is not one of " + string.Join(", ", ClientAssertionValidator.Algorithms);
+                return null;
+            }
+        }
+
+        return new ClientKeys(jwksUri, algorithm);
     }
 
     private static bool OnHost(string redirectUri, string host)
@@ -436,9 +527,11 @@ internal sealed class MetadataDocumentClients : IDisposable
         return value.Length > MaxLoggedAuthMethodLength ? $"{shown}... ({value.Length} characters)" : shown;
     }
 
-    private ResolvedClient? Refuse(string host, string reason)
+    private ResolvedClient? Refuse(string host, string reason) => Refuse<ResolvedClient>(DocumentLabel, host, reason);
+
+    private T? Refuse<T>(string what, string host, string reason) where T : class
     {
-        _log.LogWarning("Client metadata document from {Host} refused: {Reason}.", host, reason);
+        _log.LogWarning("{What} from {Host} refused: {Reason}.", what, host, reason);
         return null;
     }
 
@@ -494,6 +587,16 @@ internal sealed class MetadataDocumentClients : IDisposable
 
         throw last!;
     }
+}
+
+/// <summary>
+/// The answer of a key set fetch: the body, or none. <see cref="Limited"/> is true when nothing was asked of
+/// the host because the fetch budget of this minute is used up, which says nothing about the key set.
+/// </summary>
+internal readonly record struct KeySetFetch(byte[]? Body, bool Limited)
+{
+    public static readonly KeySetFetch Failed = new(null, Limited: false);
+    public static readonly KeySetFetch NotNow = new(null, Limited: true);
 }
 
 /// <summary>A metadata-document host resolved to a non-public address.</summary>

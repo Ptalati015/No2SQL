@@ -23,10 +23,14 @@ idp          An external identity provider (NO2SQL_OAUTH_AUTHORITY) served over 
              WWW-Authenticate points at it; a valid RS256 token works and its subject is the audit caller;
              a token for another audience, from another issuer, or expired gets 401 and no audit line.
 builtin      The built-in sign-in (NO2SQL_OAUTH_BUILTIN): the authorization server metadata has exactly the
-             R2 keys; the protected resource metadata names the server itself; a wrong owner password gets
-             401; register, authorize, login, consent and token give an access token that lists the tools
-             with "owner" as audit caller; the refresh token works; `No2SQL oauth revoke-all`, run as a
-             separate process while the server runs, cuts off both within 2 s; the owner password is in no log line.
+             R2 keys and offers none and private_key_jwt with asymmetric algorithms only; the protected
+             resource metadata names the server itself; registration with a shared secret is refused, and
+             one that asks for private_key_jwt gives a public client; a wrong owner password gets 401; a
+             client assertion without a live code is answered like any unknown code, and one sent by a
+             registered client is not looked at and does not replace its PKCE verifier; register,
+             authorize, login, consent and token give an access token that lists the tools with "owner"
+             as audit caller; the refresh token works; `No2SQL oauth revoke-all`, run as a separate
+             process while the server runs, cuts off both within 2 s; the owner password is in no log line.
 """
 import base64, hashlib, http.client, http.server, json, os, re, secrets, shutil, signal, socket, ssl
 import subprocess, sys, tempfile, threading, time, urllib.parse
@@ -364,6 +368,15 @@ def part_idp(work):
     no_secret(server, {'the access token': good}, 'idp')
 
 
+def assertion(client_id, audience):
+    """A client assertion in the right form, signed by nobody: 64 random bytes in place of an ES256 signature."""
+    def part(value):
+        return base64.urlsafe_b64encode(value if isinstance(value, bytes) else json.dumps(value).encode()).rstrip(b'=').decode()
+    now = int(time.time())
+    claims = {'iss': client_id, 'sub': client_id, 'aud': audience, 'iat': now, 'exp': now + 60, 'jti': secrets.token_hex(16)}
+    return '.'.join([part({'alg': 'ES256', 'kid': 'smoke', 'typ': 'JWT'}), part(claims), part(secrets.token_bytes(64))])
+
+
 def part_builtin(work):
     print('== builtin: the built-in sign-in', flush=True)
     password = secrets.token_urlsafe(24)
@@ -388,10 +401,15 @@ def part_builtin(work):
         s, _, t = server.request('GET', '/.well-known/oauth-authorization-server')
         meta = json.loads(t) if s == 200 else {}
         keys = ['issuer', 'authorization_endpoint', 'token_endpoint', 'jwks_uri', 'registration_endpoint', 'scopes_supported', 'response_types_supported',
-                'grant_types_supported', 'code_challenge_methods_supported', 'token_endpoint_auth_methods_supported', 'client_id_metadata_document_supported']
+                'grant_types_supported', 'code_challenge_methods_supported', 'token_endpoint_auth_methods_supported',
+                'token_endpoint_auth_signing_alg_values_supported', 'client_id_metadata_document_supported']
         check(s == 200 and list(meta) == keys and meta['issuer'] == public and meta['token_endpoint'] == public + '/token'
               and meta['code_challenge_methods_supported'] == ['S256'],
               f'authorization server metadata has exactly the R2 keys, issuer {meta.get("issuer")}')
+        algs = meta.get('token_endpoint_auth_signing_alg_values_supported', [])
+        check(meta.get('token_endpoint_auth_methods_supported') == ['none', 'private_key_jwt'] and len(algs) == 9
+              and all(a[:2] in ('RS', 'PS', 'ES') for a in algs),
+              f'the metadata offers none and private_key_jwt, with asymmetric algorithms only: {algs}')
         s, _, t = server.request('GET', '/.well-known/oauth-protected-resource/mcp')
         prm = json.loads(t) if s == 200 else {}
         check(prm.get('resource') == public + '/mcp' and prm.get('authorization_servers') == [public], f'protected resource metadata names this server: {prm}')
@@ -400,6 +418,14 @@ def part_builtin(work):
         s, _, t = server.request('POST', '/register', {'redirect_uris': [redirect], 'client_name': 'Smoke', 'token_endpoint_auth_method': 'none'})
         client_id = json.loads(t).get('client_id') if s == 201 else None
         check(s == 201 and client_id, f'dynamic client registration: {s}')
+        refused = [server.request('POST', '/register', {'redirect_uris': [redirect], 'token_endpoint_auth_method': m})[0]
+                   for m in ('client_secret_basic', 'client_secret_post', 'client_secret_jwt')]
+        check(refused == [400] * 3, f'registration with a shared secret is still refused: {refused}')
+        s, _, t = server.request('POST', '/register', {'redirect_uris': [redirect], 'client_name': 'Smoke keys', 'token_endpoint_auth_method': 'private_key_jwt',
+                                                       'jwks_uri': 'https://keys.example.net/jwks.json'})
+        asked = json.loads(t) if s == 201 else {}
+        check(s == 201 and asked.get('token_endpoint_auth_method') == 'none' and 'jwks_uri' not in asked,
+              f'registration that asks for private_key_jwt gives a public client: {s} {asked.get("token_endpoint_auth_method")}')
         verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b'=').decode()
         s, _, page = authorize(client_id, verifier)
         s, _, _ = server.request('POST', '/login', headers={'Origin': public}, form={'request': hidden(page, 'request'), 'csrf': hidden(page, 'csrf'), 'password': 'not-the-password-' + secrets.token_hex(4)})
@@ -410,10 +436,29 @@ def part_builtin(work):
         s, h, _ = server.request('POST', '/consent', headers={'Origin': public, 'Cookie': cookie},
                                  form={'request': hidden(consent, 'request'), 'csrf': hidden(consent, 'csrf'), 'decision': 'approve'})
         code = urllib.parse.parse_qs(urllib.parse.urlparse(h.get('location', '')).query).get('code', [''])[0]
-        s, _, t = server.request('POST', '/token', form={'grant_type': 'authorization_code', 'code': code, 'code_verifier': verifier, 'client_id': client_id,
-                                                         'redirect_uri': redirect, 'resource': public + '/mcp'})
+        # Client assertions (private_key_jwt). A client that has to send one needs a metadata document on a
+        # public https host, so the unit tests cover those. Here, with a registered client: an assertion
+        # that comes without a live code is answered like any unknown code, and one that comes with the
+        # code is not looked at, because a registered client is a public client.
+        exchange = {'grant_type': 'authorization_code', 'code': code, 'code_verifier': verifier, 'client_id': client_id,
+                    'redirect_uri': redirect, 'resource': public + '/mcp'}
+        asserted = {'client_assertion_type': 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer', 'client_assertion': assertion(client_id, public + '/token')}
+        s, _, t = server.request('POST', '/token', form={**exchange, **asserted, 'code': secrets.token_urlsafe(32)})
+        check(s == 400 and '"invalid_grant"' in t, f'a client assertion without a live code is answered like any unknown code: {s} {t[:120]}')
+        s, _, t = server.request('POST', '/token', form={**exchange, **asserted, 'code_verifier': base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b'=').decode()})
+        check(s == 400 and '"invalid_grant"' in t, f'a client assertion does not replace the PKCE verifier of a registered client: {s} {t[:120]}')
+        s, _, page = authorize(client_id, verifier)
+        s, h, consent = server.request('POST', '/login', headers={'Origin': public}, form={'request': hidden(page, 'request'), 'csrf': hidden(page, 'csrf'), 'password': password})
+        cookie = h.get('set-cookie', '').split(';')[0]
+        s, h, _ = server.request('POST', '/consent', headers={'Origin': public, 'Cookie': cookie},
+                                 form={'request': hidden(consent, 'request'), 'csrf': hidden(consent, 'csrf'), 'decision': 'approve'})
+        code = urllib.parse.parse_qs(urllib.parse.urlparse(h.get('location', '')).query).get('code', [''])[0]
+        exchange['code'] = code
+        del exchange['client_id']    # a client that believes it authenticates may leave it out: the assertion's iss stands in
+        s, _, t = server.request('POST', '/token', form={**exchange, **asserted})
         tokens = json.loads(t) if s == 200 else {}
-        check(s == 200 and tokens.get('token_type') == 'Bearer' and tokens.get('refresh_token'), f'login, consent and the token exchange: {s}')
+        check(s == 200 and tokens.get('token_type') == 'Bearer' and tokens.get('refresh_token'),
+              f'login, consent and the token exchange, with an assertion the registered client need not send and no client_id: {s}')
         s, _, r = server.rpc(tokens.get('access_token'), 'tools/list', rid=2)
         check(s == 200 and len(r.get('result', {}).get('tools', [])) == 10, f'the access token lists the tools: {s}')
         server.call_tool(tokens.get('access_token'), 'test_connectivity', {})

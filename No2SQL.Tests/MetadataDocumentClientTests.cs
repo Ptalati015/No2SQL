@@ -568,13 +568,16 @@ public sealed class MetadataDocumentClientTests
         await AssertRefusedAsync(server, "refused: redirect_uris is missing or has more than 10 entries.");
     }
 
+    // private_key_jwt is the one other method a document may declare, with a jwks_uri (ClientAssertionTests).
     [Theory]
     [InlineData("client_secret_basic", false)]
     [InlineData("client_secret_post", false)]
-    [InlineData("private_key_jwt", false)]
+    [InlineData("client_secret_jwt", false)]
+    [InlineData("tls_client_auth", false)]
+    [InlineData("PRIVATE_KEY_JWT", false)]
     [InlineData("none", true)]
     [InlineData(null, true)]
-    public async Task Only_public_clients_are_accepted(string? authMethod, bool accepted)
+    public async Task A_document_that_declares_a_shared_secret_or_unknown_method_is_refused(string? authMethod, bool accepted)
     {
         using var server = ServerWith(new StubHandler(_ => Json(Document(ClientId, authMethod))));
 
@@ -583,7 +586,7 @@ public sealed class MetadataDocumentClientTests
         Assert.Equal(accepted ? HttpStatusCode.OK : HttpStatusCode.BadRequest, response.StatusCode);
         if (!accepted)
         {
-            Assert.Contains(server.Logs.Lines, line => line.Contains($"refused: token_endpoint_auth_method is not none (the document declares {authMethod})."));
+            Assert.Contains(server.Logs.Lines, line => line.Contains($"refused: token_endpoint_auth_method is neither none nor private_key_jwt (the document declares {authMethod})."));
         }
     }
 
@@ -591,7 +594,7 @@ public sealed class MetadataDocumentClientTests
     // The value comes from a document any host can serve, so it is printed cut to 64 characters and without
     // anything that could start a new log line, close the bracket or pass for a different message.
     [Theory]
-    [InlineData("\"private_key_jwt\"", "private_key_jwt")]
+    [InlineData("\"client_secret_jwt\"", "client_secret_jwt")]
     [InlineData("\"self_signed_tls_client_auth\"", "self_signed_tls_client_auth")]
     [InlineData("\"urn:example.com/method\"", "urn?example?com?method")]
     [InlineData("\"\"", "an empty string")]
@@ -615,7 +618,7 @@ public sealed class MetadataDocumentClientTests
         Assert.DoesNotContain("declares", body);
         var line = Assert.Single(server.Logs.Lines, l => l.Contains("token_endpoint_auth_method"));
         Assert.Equal(
-            $"Warning {typeof(MetadataDocumentClients).FullName}: Client metadata document from client.example.com refused: token_endpoint_auth_method is not none (the document declares {logged}). ",
+            $"Warning {typeof(MetadataDocumentClients).FullName}: Client metadata document from client.example.com refused: token_endpoint_auth_method is neither none nor private_key_jwt (the document declares {logged}). ",
             Visible(line));
     }
 

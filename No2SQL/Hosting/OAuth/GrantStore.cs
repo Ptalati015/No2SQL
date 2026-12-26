@@ -14,6 +14,10 @@ namespace No2SQL.Hosting.OAuth;
 /// and presenting a used one revokes the whole family. A family lives at most 30 days.</item>
 /// <item>The access tokens issued in a family are remembered until they expire, so revoking the family
 /// (a reused code or refresh token, or <c>No2SQL oauth revoke &lt;client_id&gt;</c>) also refuses them.</item>
+/// <item>A family created for a client that authenticates (<c>private_key_jwt</c>, R34) says so in
+/// <c>client_auth</c>, and its refresh token is rotated only for a request that carried that client's
+/// valid assertion. A family whose client authenticates for it later is marked then. Families of public
+/// clients have no such field, as before 1.2.1.</item>
 /// </list>
 /// </summary>
 internal sealed class GrantStore
@@ -36,7 +40,8 @@ internal sealed class GrantStore
     }
 
     /// <summary>Creates a family for a redeemed code and returns its first refresh token, or null when the family was already revoked.</summary>
-    public string? CreateGrant(string family, string clientId, string scope, string accessTokenId, DateTimeOffset accessTokenExpires)
+    /// <param name="clientAuthenticates">True when the code was redeemed by, or issued to, a client that authenticates with an assertion.</param>
+    public string? CreateGrant(string family, string clientId, string scope, string accessTokenId, DateTimeOffset accessTokenExpires, bool clientAuthenticates)
     {
         var refreshToken = NewToken();
         var created = _document.Update(document =>
@@ -57,6 +62,7 @@ internal sealed class GrantStore
                 ExpiresAt = now + RefreshTokenLifetime,
                 RefreshHash = Hash(refreshToken),
                 AccessTokens = [new IssuedAccessToken { Jti = accessTokenId, Expires = accessTokenExpires }],
+                ClientAuth = clientAuthenticates ? ClientAssertionValidator.Method : null,
             });
             return true;
         }, created => created);
@@ -65,10 +71,26 @@ internal sealed class GrantStore
     }
 
     /// <summary>
-    /// Rotates a refresh token. A used token revokes its family; an unknown, expired or other client's token is
-    /// refused; a requested scope outside the grant's is refused before anything is rotated.
+    /// Whose refresh token this is, without using it: the client of a family's current token, and whether
+    /// that client has to authenticate. Null for an unknown, used or expired token. The token endpoint asks
+    /// before it looks at a client assertion, so that only the assertion of a token's own client is ever
+    /// checked (R34).
     /// </summary>
-    public RefreshResult Refresh(string refreshToken, string clientId, IReadOnlyCollection<string>? requestedScopes, string accessTokenId, DateTimeOffset accessTokenExpires)
+    public GrantOwner? Owner(string refreshToken)
+    {
+        var presented = Hash(refreshToken);
+        var now = _clock.GetUtcNow();
+        var grant = _document.Read().Grants.FirstOrDefault(g => g.RefreshHash == presented && g.ExpiresAt > now);
+        return grant is null ? null : new GrantOwner(grant.ClientId, grant.ClientAuth is not null);
+    }
+
+    /// <summary>
+    /// Rotates a refresh token. A used token revokes its family; an unknown, expired or other client's token is
+    /// refused, and so is the token of a client that authenticates when the request did not; a requested
+    /// scope outside the grant's is refused before anything is rotated.
+    /// </summary>
+    /// <param name="authenticated">True when the request proved to come from <paramref name="clientId"/> with a client assertion.</param>
+    public RefreshResult Refresh(string refreshToken, string clientId, IReadOnlyCollection<string>? requestedScopes, string accessTokenId, DateTimeOffset accessTokenExpires, bool authenticated)
     {
         var presented = Hash(refreshToken);
         var next = NewToken();
@@ -95,6 +117,12 @@ internal sealed class GrantStore
                 return RefreshResult.Invalid;
             }
 
+            // Any value here, also one a later version wrote, means the client has to authenticate.
+            if (current.ClientAuth is not null && !authenticated)
+            {
+                return RefreshResult.Invalid;
+            }
+
             var granted = current.Scope.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (requestedScopes is { Count: > 0 } && !requestedScopes.All(granted.Contains))
             {
@@ -105,6 +133,13 @@ internal sealed class GrantStore
             if (current.UsedHashes.Count > MaxUsedHashes)
             {
                 current.UsedHashes.RemoveRange(0, current.UsedHashes.Count - MaxUsedHashes);
+            }
+
+            // A client that has authenticated for this family once has to do so from then on: its document
+            // declared private_key_jwt after the family was created, and a refresh token alone is no longer enough.
+            if (authenticated)
+            {
+                current.ClientAuth ??= ClientAssertionValidator.Method;
             }
 
             current.RefreshHash = Hash(next);
@@ -249,6 +284,9 @@ internal sealed class GrantsDocument
     }
 }
 
+/// <summary>The client a live authorization code or refresh token was issued to, and whether it has to authenticate to use it.</summary>
+internal sealed record GrantOwner(string ClientId, bool Authenticates);
+
 /// <summary>One refresh-token family.</summary>
 internal sealed class Grant
 {
@@ -260,6 +298,9 @@ internal sealed class Grant
     [JsonPropertyName("refresh_hash")] public string RefreshHash { get; set; } = "";
     [JsonPropertyName("used_hashes")] public List<string> UsedHashes { get; set => field = value ?? []; } = [];
     [JsonPropertyName("access_tokens")] public List<IssuedAccessToken> AccessTokens { get; set => field = value ?? []; } = [];
+
+    /// <summary>"private_key_jwt" when the client has to authenticate to use this family; absent for a public client.</summary>
+    [JsonPropertyName("client_auth"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ClientAuth { get; set; }
 }
 
 /// <summary>An access token by its jti and expiry. The token itself is never stored.</summary>

@@ -60,7 +60,7 @@ Point MCP clients at `https://<NO2SQL_DOMAIN>/mcp` and send the token as
   HEALTHCHECK.
 - **Stopping.** By default, `docker stop` kills the container 10 s after SIGTERM. The example sets
   `stop_grace_period: 30s` so that tool calls in flight can finish.
-- **Updates.** Pin a version tag (for example `:1.2.0`) instead of `latest`. Update when a new
+- **Updates.** Pin a version tag (for example `:1.2.1`) instead of `latest`. Update when a new
   release ships: it carries .NET runtime patches.
 - **Stdio from the same image.** `docker run -i --rm -e NO2SQL_TRANSPORT=stdio -e NO2SQL_MONGO ghcr.io/ptalati015/no2sql:<version>`
   gives a local stdio server, with no ports and no Caddy.
